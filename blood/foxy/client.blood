@@ -1,0 +1,1564 @@
+namespace foxy
+
+pub const API_USER_AGENT: str = "MozillaVPN/2.35.0 (sys:linux; iap:true)"
+pub const FXA_USER_AGENT: str = "Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+pub const JSON_ACCEPT: str = "application/json"
+pub const FXA_SERVER: str = "https://oauth.accounts.firefox.com/v1"
+pub const GUARDIAN_SERVER: str = "https://vpn.mozilla.org"
+pub const FXA_HOSTS_2: [str; 2] = ["oauth.accounts.firefox.com", "api.accounts.firefox.com"]
+const IO_TIMEOUT_MS: u64 = 20_000
+const ASK_TIMEOUT_MS: u64 = 60_000
+const MAX_BODY: u64 = 1_048_576
+
+pub enum Denied {
+    Token,
+    Quota { wait: u64 },
+    Challenged { status: u16 },
+    Unreachable { why: str },
+    Pass,
+    Other { status: u16 },
+}
+
+impl std.Show for Denied {
+    fn show(d: Denied, mut s: str) {
+        match d {
+            .Token => s.push("the account token was refused"),
+            .Quota { wait } => if wait == 0 {
+                s.push("the account has no quota left")
+            } else {
+                s.push("the account plane asked to wait ")
+                std.text.push_u64(mut s, wait)
+                s.push("s")
+            },
+            .Challenged { status } => {
+                s.push("the edge answered ")
+                std.text.push_u64(mut s, status.to_u64())
+                s.push(" and asked for a challenge")
+            },
+            .Unreachable { why } => {
+                s.push("the account plane is unreachable: ")
+                s.push(why)
+            },
+            .Pass => s.push("the pass was refused for an accepted grant: check the VPN entitlement or device list"),
+            .Other { status } => {
+                s.push("the account plane answered ")
+                std.text.push_u64(mut s, status.to_u64())
+            },
+        }
+    }
+}
+
+pub fn Denied.is_final(d: Denied) -> bool {
+    d is .Token
+}
+
+pub fn Denied.is_retryable(d: Denied) -> bool {
+    !(d is .Token) && !(d is .Pass)
+}
+
+pub fn Denied.retry_after(d: Denied) -> u64 {
+    match d { .Quota { wait } => wait, _ => 0 }
+}
+
+pub fn denied_of_status(status: u16, retry_after: u64) -> Option<Denied> {
+    match status {
+        401 => .Some(Denied.Token),
+        403 => .Some(Denied.Token),
+        406 => .Some(Denied.Challenged { status: 406 }),
+        429 => .Some(Denied.Quota { wait: retry_after }),
+        _ => .None,
+    }
+}
+
+fn reply_denied(reply: HttpReply) -> Option<Denied> {
+    let retry = reply.header_number("Retry-After") ?? 0
+    denied_of_status(reply.status, retry)
+}
+
+pub struct Endpoint {
+    pub host: str
+    pub port: u16
+    pub base: str,
+}
+
+pub fn Endpoint.parse(url: str) -> Option<Endpoint> {
+    let rest = strip_prefix(url, "https://") ?? return .None
+    let (authority, base) = match find_byte_str(rest, '/') {
+        .Some(at) => {
+            let raw_base = slice_str(rest, at, rest.len())
+            let trimmed = trim_end_slash(raw_base)
+            let b = if trimmed.len() == 0 { "/".clone() } else { trimmed }
+            (slice_str(rest, 0, at), b)
+        },
+        .None => (rest.clone(), "/".clone()),
+    }
+    let (host, port) = parse_authority(authority) ?? return .None
+    if host.len() == 0 {
+        return .None
+    }
+    .Some(Endpoint { host, port, base })
+}
+
+fn parse_authority(authority: str) -> Option<(str, u16)> {
+    let ab: [u8] = authority
+    if ab.len() == 0 {
+        return .None
+    }
+    if ab[0] == '[' {
+        let close = find_byte_slice(ab, 0, ab.len(), ']') ?? return .None
+        let host = std.text.from_utf8_slice(ab[1..close]) ?? return .None
+        if close + 1 == ab.len() {
+            return .Some((host, 443))
+        }
+        if ab[close + 1] != ':' {
+            return .None
+        }
+        let port = parse_u16_port(ab[close + 2..ab.len()]) ?? return .None
+        return .Some((host, port))
+    }
+    let colon = rfind_byte_slice(ab, 0, ab.len(), ':')
+    match colon {
+        .Some(at) => {
+            let host = std.text.from_utf8_slice(ab[0..at]) ?? return .None
+            let port = parse_u16_port(ab[at + 1..ab.len()]) ?? return .None
+            .Some((host, port))
+        },
+        .None => .Some((authority.clone(), 443)),
+    }
+}
+
+fn rfind_byte_slice(bytes: [u8], from: u64, to: u64, c: u8) -> Option<u64> {
+    let at = to
+    while at > from {
+        at -= 1
+        if bytes[at] == c {
+            return .Some(at)
+        }
+    }
+    .None
+}
+
+fn parse_u16_port(bytes: [u8]) -> Option<u16> {
+    let start: u64 = if bytes.len() > 0 && bytes[0] == '+' { 1 } else { 0 }
+    if start >= bytes.len() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in start..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        if value > 65535 {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 {
+            return .None
+        }
+    }
+    .Some(value.to_u16())
+}
+
+fn strip_prefix(text: str, prefix: str) -> Option<str> {
+    let tb: [u8] = text
+    let pb: [u8] = prefix
+    if tb.len() < pb.len() {
+        return .None
+    }
+    for i in 0..pb.len() {
+        if tb[i] != pb[i] {
+            return .None
+        }
+    }
+    .Some(std.text.from_utf8_slice(tb[pb.len()..tb.len()]) ?? "")
+}
+
+fn find_byte_str(text: str, c: u8) -> Option<u64> {
+    let b: [u8] = text
+    let at = std.bytes.find_byte(b, 0, b.len(), c)
+    if at >= b.len() { .None } else { .Some(at) }
+}
+
+fn find_byte_slice(bytes: [u8], from: u64, to: u64, c: u8) -> Option<u64> {
+    let at = std.bytes.find_byte(bytes, from, to, c)
+    if at >= to { .None } else { .Some(at) }
+}
+
+fn slice_str(text: str, start: u64, end: u64) -> str {
+    let b: [u8] = text
+    std.text.from_utf8_slice(b[start..end]) ?? ""
+}
+
+fn trim_end_slash(text: str) -> str {
+    let b: [u8] = text
+    let end = b.len()
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    std.text.from_utf8_slice(b[0..end]) ?? ""
+}
+
+pub fn endpoint_url(ep: Endpoint, path: str) -> str {
+    let b: [u8] = ep.base
+    let end = b.len()
+    while end > 0 && b[end - 1] == '/' {
+        end -= 1
+    }
+    let base = std.text.from_utf8_slice(b[0..end]) ?? ""
+    if base.len() == 0 && path.len() == 0 {
+        return "/".clone()
+    }
+    std.text.concat(base, path)
+}
+
+pub fn endpoint_host_header(ep: Endpoint) -> str {
+    if std.text.contains(ep.host, ":") {
+        let out = std.text.concat("[", ep.host)
+        let out2 = std.text.concat(out, "]")
+        if ep.port == 443 {
+            return out2
+        }
+        let out3 = std.text.concat(out2, ":")
+        let port = std.text.with_capacity(8)
+        std.text.push_u64(mut port, ep.port.to_u64())
+        return std.text.concat(out3, port)
+    }
+    if ep.port == 443 {
+        return ep.host.clone()
+    }
+    let out = std.text.concat(ep.host, ":")
+    let port = std.text.with_capacity(8)
+    std.text.push_u64(mut port, ep.port.to_u64())
+    std.text.concat(out, port)
+}
+
+fn host_is(host: str, expected: str) -> bool {
+    let hb: [u8] = host
+    let eb: [u8] = expected
+    if hb.len() != eb.len() {
+        return false
+    }
+    for i in 0..hb.len() {
+        if lower_byte(hb[i]) != lower_byte(eb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn ends_with_fold(host: str, suffix: str) -> bool {
+    let hb: [u8] = host
+    let sb: [u8] = suffix
+    if hb.len() < sb.len() {
+        return false
+    }
+    let off = hb.len() - sb.len()
+    for i in 0..sb.len() {
+        if lower_byte(hb[off + i]) != lower_byte(sb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_fxa_host(host: str) -> bool {
+    host_is(host, "accounts.firefox.com") || ends_with_fold(host, ".accounts.firefox.com")
+}
+
+pub fn fxa_attempts(ep: Endpoint) -> Vec<Endpoint> {
+    let out: Vec<Endpoint> = Vec.with_capacity(3)
+    out.push(ep.clone())
+    for host in FXA_HOSTS_2 {
+        if host != ep.host {
+            let dup = false
+            for seen in out {
+                if seen.host == host {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                out.push(Endpoint { host: host.clone(), port: ep.port, base: ep.base.clone() })
+            }
+        }
+    }
+    out
+}
+
+fn response_denied(reply: HttpReply) -> Result<(), Denied> {
+    if reply.status == 401 || reply.status == 403 {
+        return Result.Err(Denied.Token)
+    }
+    if reply.status == 406 {
+        return Result.Err(Denied.Challenged { status: 406 })
+    }
+    if reply.status == 429 {
+        return Result.Err(Denied.Quota { wait: reply.header_number("Retry-After") ?? 0 })
+    }
+    Result.Ok(())
+}
+
+fn text_ends_exact(text: str, suffix: str) -> bool {
+    let tb: [u8] = text
+    let sb: [u8] = suffix
+    if tb.len() < sb.len() {
+        return false
+    }
+    let off = tb.len() - sb.len()
+    for i in 0..sb.len() {
+        if tb[off + i] != sb[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn host_is_literal(host: str) -> bool {
+    let b: [u8] = host
+    if b.len() == 0 {
+        return false
+    }
+    for i in 0..b.len() {
+        if b[i] == ':' {
+            return true
+        }
+    }
+    let groups: u64 = 1
+    let digits: u64 = 0
+    let value: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= '0' && c <= '9' {
+            digits += 1
+            value = value * 10 + (c - '0').to_u64()
+            if value > 255 {
+                return false
+            }
+        } else if c == '.' {
+            if digits == 0 {
+                return false
+            }
+            groups += 1
+            digits = 0
+            value = 0
+        } else {
+            return false
+        }
+    }
+    groups == 4 && digits > 0
+}
+
+fn wants_h2(ep: Endpoint, agent: Agent) -> bool {
+    let plain = agent is .Api || agent is .Fxa
+    !plain && !host_is_literal(ep.host) && text_ends_exact(ep.host, "firefox.com")
+}
+
+fn client_exchange_mode(
+    ep: Endpoint,
+    agent: Agent,
+    allow_h2: bool,
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    max_body: u64,
+) -> Result<HttpReply, str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.os.Libc, tls.Tls } {
+    if allow_h2 && wants_h2(ep.clone(), agent) {
+        let reply: Result<HttpReply, FoxyError> = try {
+            Result.Ok(h2_http_ask(ep.host.clone(), ep.port, endpoint_host_header(ep.clone()), method, url, headers, body, ASK_TIMEOUT_MS, max_body)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        return match reply {
+            .Ok(r) => Result.Ok(r),
+            .Err(err) => Result.Err(error_text(err)),
+        }
+    }
+    let reply: Result<HttpReply, FoxyError> = try {
+        Result.Ok(http_request_tls(ep.host.clone(), ep.port, method, url, headers, body, ASK_TIMEOUT_MS, max_body)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match reply {
+        .Ok(r) => Result.Ok(r),
+        .Err(err) => Result.Err(error_text(err)),
+    }
+}
+
+fn client_exchange(
+    ep: Endpoint,
+    agent: Agent,
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    max_body: u64,
+) -> Result<HttpReply, str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    client_exchange_mode(ep, agent, true, method, url, headers, body, max_body)
+}
+
+fn client_relayed(
+    ep: Endpoint,
+    relay: Relay,
+    agent: Agent,
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+    max_body: u64,
+) -> Result<HttpReply, str>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    let absolute = std.text.concat("https://", std.text.concat(endpoint_host_header(ep.clone()), url.clone()))
+    let direct = client_exchange_mode(ep, agent, true, method.clone(), url.clone(), headers.clone(), body, max_body)
+    match direct {
+        .Ok(reply) => {
+            if reply.status / 100 == 2 || !relay_failover(relay.clone(), reply.status) {
+                return Result.Ok(reply.clone())
+            }
+        },
+        .Err(_) => {},
+    }
+    for candidate in relay.candidates {
+        let path = relay_request_path(candidate.clone(), absolute.clone())
+        let tried = client_exchange_mode(candidate.clone(), agent, false, method.clone(), path, headers.clone(), body, max_body)
+        match tried {
+            .Ok(reply) => {
+                let relay_error = reply.header("X-Relay-Error")
+                match relay_error {
+                    .Some(error) => {
+                        let line = std.text.concat("foxy: relay ", candidate.host.clone())
+                        let line2 = std.text.concat(line, " refused the call: ")
+                        std.sys.Stdio.eprintln(std.text.concat(line2, error))
+                        continue
+                    },
+                    .None => {},
+                }
+                if relay_failover(relay.clone(), reply.status) || (reply.status >= 502 && reply.status <= 504) {
+                    continue
+                }
+                return Result.Ok(reply.clone())
+            },
+            .Err(why) => {
+                let line = std.text.concat("foxy: relay ", candidate.host.clone())
+                let line2 = std.text.concat(line, " failed: ")
+                std.sys.Stdio.eprintln(std.text.concat(line2, why))
+            },
+        }
+    }
+    direct
+}
+
+/// One request and answer through the jar; the agent and accept are the caller's because API and challenge differ.
+pub fn client_send(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    agent: Agent,
+    method: str,
+    path: str,
+    extra: Vec<(str, str)>,
+    body: [u8],
+    max_body: u64,
+) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls } {
+    // The API is served under the origin's prefix; the challenge at its root, so only the API takes it.
+    let url = match agent {
+        .Api | .Fxa => endpoint_url(ep.clone(), path.clone()),
+        _ => path.clone(),
+    };
+    let cookie = jar.header(ep.host.clone());
+    let ua = Agent.user_agent(agent, fxa_ua);
+    let accept = Agent.accept(agent);
+    let headers: Vec<(str, str)> = Vec.with_capacity(extra.len() + 5)
+    headers.push(("User-Agent".clone(), ua))
+    headers.push(("Accept".clone(), accept))
+    headers.push(("Connection".clone(), "close".clone()))
+    for pair in extra {
+        headers.push(pair.clone())
+    }
+    match cookie {
+        .Some(value) => headers.push(("Cookie".clone(), value)),
+        .None => {},
+    }
+    let host_header = endpoint_host_header(ep.clone());
+    let routed = relay.is_on() && relay_route_matches(relay.clone(), host_header, url.clone())
+    let answer = if routed {
+        client_relayed(ep.clone(), relay, agent, method, url, headers, body, max_body)
+    } else {
+        client_exchange(ep.clone(), agent, method, url, headers, body, max_body)
+    }
+    let reply = match answer {
+        .Ok(r) => r,
+        .Err(why) => return Result.Err(Denied.Unreachable { why }),
+    }
+    jar.absorb(ep.host.clone(), reply.clone())
+    Result.Ok(reply)
+}
+
+/// An FxA call: the pinned Firefox identity first; a 406 solves and retries under it, then the MozillaVPN identity.
+fn send_fxa(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    method: str,
+    path: str,
+    extra: Vec<(str, str)>,
+    body: [u8],
+) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    send_challenge_fxa(ep, mut jar, relay, fxa_ua, method, path, extra, body)
+}
+
+/// A Guardian/API call: FxA hosts take the FxA path, every other origin the account plane's own agent.
+fn send_api(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    method: str,
+    path: str,
+    extra: Vec<(str, str)>,
+    body: [u8],
+    max_body: u64,
+) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let _ = max_body
+    send_with_challenge(ep, mut jar, relay, fxa_ua, method, path, extra, body, max_body)
+}
+
+pub struct LoginOutcome {
+    pub session: str
+    pub verified: bool
+    pub method: Option<str>,
+}
+
+fn errno(reply: HttpReply) -> Option<u64> {
+    let raw = reply.field("errno") ?? return .None
+    parse_decimal(raw.trim())
+}
+
+fn login_on(
+    ep: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    email: str,
+    stretched: str,
+) -> Result<LoginOutcome, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let last: Denied = Denied.Token
+    let methods: [str; 2] = ["", "email-2fa"]
+    let index: u64 = 0
+    while index < 2 {
+        let method = methods[index]
+        let body: LoginBody = login_body(email, stretched, method)
+        let extra: Vec<(str, str)> = [("Content-Type".clone(), JSON_ACCEPT.clone())]
+        let reply_res = send_fxa(ep.clone(), mut jar, relay.clone(), fxa_ua, "POST".clone(), "/account/login".clone(), extra, body.bytes())
+        match reply_res {
+            .Err(err) => return Result.Err(err),
+            .Ok(reply) => {
+                let code_errno = errno(reply.clone())
+                if code_errno is .Some(107) && index == 0 {
+                    index += 1
+                    continue
+                }
+                if response_denied(reply.clone()) is .Err(err) {
+                    return Result.Err(err)
+                }
+                if code_errno is .Some(_) {
+                    return Result.Err(Denied.Other { status: reply.status })
+                }
+                if reply.status < 200 || reply.status >= 300 {
+                    return Result.Err(Denied.Other { status: reply.status })
+                }
+                let session = match reply.field("sessionToken") {
+                    .Some(v) => v,
+                    .None => return Result.Err(Denied.Token),
+                }
+                let verified = match reply.field("verified") {
+                    .Some(v) => v == "true",
+                    .None => false,
+                }
+                let method_opt = reply.field("verificationMethod")
+                return Result.Ok(LoginOutcome { session, verified, method: method_opt })
+            },
+        }
+    }
+    Result.Err(last)
+}
+
+fn host_may_fallback(d: Denied) -> bool {
+    match d {
+        .Token => false,
+        .Quota { .. } => false,
+        .Pass => false,
+        .Challenged { .. } => true,
+        .Unreachable { .. } => true,
+        .Other { status } => status == 0 || status == 404 || status == 405 || status == 406 || status >= 500,
+    }
+}
+
+/// Password sign-in. Tries the endpoint host, then the two pinned Firefox Accounts hosts.
+pub fn fxa_login(
+    fxa: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    email: str,
+    password: str,
+) -> Result<LoginOutcome, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let identity = normalize_identity(email)
+    let stretched = auth_pw(identity, password)
+    let last: Denied = Denied.Unreachable { why: "no Firefox Accounts host".clone() }
+    for ep in fxa_attempts(fxa) {
+        let res = login_on(ep.clone(), mut jar, relay.clone(), fxa_ua, identity, stretched)
+        match res {
+            .Ok(outcome) => return Result.Ok(outcome),
+            .Err(err) => {
+                if host_may_fallback(err.clone()) {
+                    last = err
+                } else {
+                    return Result.Err(err)
+                }
+            },
+        }
+    }
+    Result.Err(last)
+}
+
+fn token_paths(ep: Endpoint, session_token: bool) -> [str; 2] {
+    if !session_token && ends_with_fold(ep.host, "oauth.accounts.firefox.com") {
+        ["/token".clone(), "/oauth/token".clone()]
+    } else {
+        ["/oauth/token".clone(), "/token".clone()]
+    }
+}
+
+fn nonce() -> Option<str>
+    needs { std.sys.Random } {
+    let raw: Option<Vec<u8>> = try {
+        .Some(random_bytes(6)?)
+    } catch {
+        err => .None,
+    }
+    match raw {
+        .Some(bytes) => .Some(base64_encode(bytes)),
+        .None => .None,
+    }
+}
+
+fn token_reply(
+    reply: HttpReply,
+    refresh_token: Option<str>,
+    timestamp: u64,
+    session_token: bool,
+) -> Result<Auth, Denied> {
+    if response_denied(reply.clone()) is .Err(err) {
+        return Result.Err(err)
+    }
+    if !session_token && reply.status == 400 {
+        return Result.Err(Denied.Token)
+    }
+    if reply.status != 200 {
+        return Result.Err(Denied.Other { status: reply.status })
+    }
+    let access_token = match reply.field("access_token") {
+        .Some(v) => v,
+        .None => return Result.Err(Denied.Token),
+    }
+    let fresh_refresh = reply.field("refresh_token")
+    let refresh = match fresh_refresh {
+        .Some(v) => v,
+        .None => match refresh_token.clone() {
+            .Some(v) => v,
+            .None => return Result.Err(Denied.Token),
+        },
+    }
+    let ttl_raw = reply.field("expires_in") ?? "86400"
+    let ttl = parse_decimal(ttl_raw.trim()) ?? 86_400
+    Result.Ok(Auth { access_token, refresh_token: refresh, expires_at: timestamp + ttl })
+}
+
+/// The token exchange: only the credentials grant is Hawk-signed; the refresh grant is not.
+pub fn fxa_token(
+    fxa: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    session_token: Option<str>,
+    refresh_token: Option<str>,
+    timestamp: u64,
+) -> Result<Auth, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let body: TokenBody = match session_token {
+        .Some(_) => token_body("fxa-credentials".clone(), ""),
+        .None => match refresh_token {
+            .Some(refresh) => token_body("refresh_token".clone(), refresh.clone()),
+            .None => return Result.Err(Denied.Token),
+        },
+    }
+    let has_session = session_token is .Some(_)
+    let last: Denied = Denied.Token
+    for ep in fxa_attempts(fxa) {
+        let paths = token_paths(ep.clone(), has_session)
+        let at: u64 = 0
+        while at < 2 {
+            let path = paths[at]
+            let extra: Vec<(str, str)> = [("Content-Type".clone(), JSON_ACCEPT.clone())]
+            match session_token.clone() {
+                .Some(session) => {
+                    let creds = hawk_credentials(session) ?? return Result.Err(Denied.Token)
+                    let nonce_str = nonce() ?? return Result.Err(Denied.Token)
+                    let signed = signed_header(
+                        "POST",
+                        endpoint_url(ep.clone(), path),
+                        ep.host,
+                        ep.port,
+                        body.bytes(),
+                        timestamp,
+                        nonce_str,
+                        creds.0,
+                        creds.1,
+                    )
+                    extra.push(("Authorization".clone(), signed))
+                },
+                .None => {},
+            }
+            let reply_res = send_fxa(ep.clone(), mut jar, relay.clone(), fxa_ua, "POST".clone(), path, extra, body.bytes())
+            match reply_res {
+                .Err(err) => {
+                    if host_may_fallback(err.clone()) {
+                        last = err
+                        at += 1
+                        continue
+                    }
+                    return Result.Err(err)
+                },
+                .Ok(reply) => {
+                    let parsed = token_reply(reply, refresh_token.clone(), timestamp, has_session)
+                    match parsed {
+                        .Ok(auth) => return Result.Ok(auth),
+                        .Err(err) => {
+                            if at == 0 && (err is .Token || err is .Quota { .. }) {
+                                return Result.Err(err)
+                            }
+                            last = err
+                        },
+                    }
+                },
+            }
+            at += 1
+        }
+    }
+    Result.Err(last)
+}
+
+/// The token exchange: only the credentials grant is Hawk-signed; the refresh grant is not.
+fn fxa_token_renew(
+    fxa: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    session_token: Option<str>,
+    refresh_token: Option<str>,
+    timestamp: u64,
+) -> Result<Auth, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let body: TokenBody = match session_token {
+        .Some(_) => token_body("fxa-credentials".clone(), ""),
+        .None => match refresh_token {
+            .Some(refresh) => token_body("refresh_token".clone(), refresh.clone()),
+            .None => return Result.Err(Denied.Token),
+        },
+    }
+    let has_session = session_token is .Some(_)
+    let last: Denied = Denied.Token
+    for ep in fxa_attempts(fxa) {
+        let paths = token_paths(ep.clone(), has_session)
+        let at: u64 = 0
+        while at < 2 {
+            let path = paths[at]
+            let extra: Vec<(str, str)> = [("Content-Type".clone(), JSON_ACCEPT.clone())]
+            match session_token.clone() {
+                .Some(session) => {
+                    let creds = hawk_credentials(session) ?? return Result.Err(Denied.Token)
+                    let nonce_str = nonce() ?? return Result.Err(Denied.Token)
+                    let signed = signed_header(
+                        "POST",
+                        endpoint_url(ep.clone(), path),
+                        ep.host,
+                        ep.port,
+                        body.bytes(),
+                        timestamp,
+                        nonce_str,
+                        creds.0,
+                        creds.1,
+                    )
+                    extra.push(("Authorization".clone(), signed))
+                },
+                .None => {},
+            }
+            let reply_res = send_fxa(ep.clone(), mut jar, relay.clone(), fxa_ua, "POST".clone(), path, extra, body.bytes())
+            match reply_res {
+                .Err(err) => {
+                    if host_may_fallback(err.clone()) {
+                        last = err
+                        at += 1
+                        continue
+                    }
+                    return Result.Err(err)
+                },
+                .Ok(reply) => {
+                    let parsed = token_reply(reply, refresh_token.clone(), timestamp, has_session)
+                    match parsed {
+                        .Ok(auth) => return Result.Ok(auth),
+                        .Err(err) => {
+                            if at == 0 && (err is .Token || err is .Quota { .. }) {
+                                return Result.Err(err)
+                            }
+                            last = err
+                        },
+                    }
+                },
+            }
+            at += 1
+        }
+    }
+    Result.Err(last)
+}
+
+pub struct Pass {
+    pub token: str
+    pub expires_at: Option<u64>
+    pub quota_remaining: Option<u64>
+    pub quota_reset: Option<u64>
+    pub quota_limit: Option<u64>,
+}
+
+fn allowance_bytes(mut out: str, bytes: u64) {
+    let kib: u64 = 1024
+    let mib: u64 = 1_048_576
+    let gib: u64 = 1_073_741_824
+    if bytes < kib {
+        std.text.push_u64(mut out, bytes)
+        out.push(" B")
+        return
+    }
+    if bytes < mib {
+        std.text.push_u64(mut out, bytes / kib)
+        out.push(" KiB")
+        return
+    }
+    if bytes < gib {
+        std.text.push_u64(mut out, bytes / mib)
+        out.push(" MiB")
+        return
+    }
+    let tenths = bytes / (gib / 10)
+    std.text.push_u64(mut out, tenths / 10)
+    out.push(".")
+    std.text.push_u64(mut out, tenths % 10)
+    out.push(" GiB")
+}
+
+fn allowance_clock(mut out: str, seconds: u64) {
+    let hours = seconds / 3_600
+    let minutes = (seconds % 3_600) / 60
+    if hours > 0 {
+        std.text.push_u64(mut out, hours)
+        out.push("h ")
+        std.text.push_u64(mut out, minutes)
+        out.push("m")
+    } else if minutes > 0 {
+        std.text.push_u64(mut out, minutes)
+        out.push("m")
+    } else {
+        std.text.push_u64(mut out, seconds)
+        out.push("s")
+    }
+}
+
+pub fn Pass.allowance_line(p: Pass) -> Option<str> {
+    let left = match p.quota_remaining {
+        .Some(v) => v,
+        .None => return .None,
+    };
+    let out = std.text.with_capacity(64)
+    allowance_bytes(mut out, left)
+    match p.quota_limit {
+        .Some(v) => {
+            out.push(" of ")
+            allowance_bytes(mut out, v)
+        },
+        .None => {},
+    }
+    match p.quota_reset {
+        .Some(v) => {
+            out.push(", resets in ")
+            allowance_clock(mut out, v)
+        },
+        .None => {},
+    }
+    .Some(out)
+}
+
+pub fn Pass.renews_in(p: Pass, now: u64) -> u64 {
+    let ceiling: u64 = 1_800
+    let floor: u64 = 15
+    let safety: u64 = 30
+    match p.expires_at {
+        .None => 240,
+        .Some(at) => {
+            let remaining = if at > now { at - now } else { 0 }
+            if remaining == 0 {
+                floor
+            } else if remaining <= safety {
+                let half = remaining / 2
+                if half < 1 { 1 } else { half }
+            } else {
+                let half = remaining / 2
+                let before_expiry = remaining - safety
+                let delay = if half < before_expiry { half } else { before_expiry }
+                if delay < floor { delay = floor }
+                if delay > ceiling { delay = ceiling }
+                delay
+            }
+        },
+    }
+}
+
+pub fn renewal_gap(d: Denied, attempt: u32, pass_left: Option<u64>) -> u64 {
+    let named = d.retry_after()
+    if named > 0 {
+        if named < 1 { return 1 }
+        if named > 43_200 { return 43_200 }
+        return named
+    }
+    let shift = if attempt > 8 { 8 } else { attempt }
+    let guessed = 5u64 << shift.to_u64()
+    if guessed > 900 { guessed = 900 }
+    match pass_left {
+        .Some(left) => {
+            let pause = if guessed < left { guessed } else { left }
+            if pause < 1 { pause = 1 }
+            pause
+        },
+        .None => guessed,
+    }
+}
+
+fn bearer_header(access_token: str) -> Vec<(str, str)> {
+    let extra: Vec<(str, str)> = Vec.with_capacity(2)
+    extra.push(("Authorization".clone(), std.text.concat("Bearer ", access_token)))
+    extra.push(("Content-Type".clone(), JSON_ACCEPT.clone()))
+    extra
+}
+
+pub fn guardian_pass(
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    access_token: str,
+) -> Result<Pass, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let reply_res = send_api(guardian, mut jar, relay, fxa_ua, "GET".clone(), "/api/v1/fpn/token".clone(), bearer_header(access_token), [], MAX_BODY)
+    match reply_res {
+        .Err(err) => Result.Err(err),
+        .Ok(reply) => {
+            if response_denied(reply.clone()) is .Err(err) {
+                return Result.Err(err)
+            }
+            if reply.status != 200 {
+                return Result.Err(Denied.Other { status: reply.status })
+            }
+            let token = match reply.field("token") {
+                .Some(v) => if v.len() > 0 { v } else { return Result.Err(Denied.Token) },
+                .None => return Result.Err(Denied.Token),
+            }
+            let field_exp: Option<u64> = match reply.field("expires_at") {
+                .Some(v) => parse_decimal(v.trim()),
+                .None => .None,
+            }
+            let expires_at: Option<u64> = match field_exp {
+                .Some(v) => if v > 0 { .Some(v) } else { jwt_expiry(token) },
+                .None => jwt_expiry(token),
+            }
+            let quota_remaining = reply.header_number("X-Quota-Remaining")
+            let quota_reset = reply.header_number("X-Quota-Reset")
+            let quota_limit = reply.header_number("X-Quota-Limit")
+            Result.Ok(Pass { token, expires_at, quota_remaining, quota_reset, quota_limit })
+        },
+    }
+}
+
+pub fn guardian_activate(
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    access_token: str,
+) -> Result<(), Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let reply_res = send_api(guardian, mut jar, relay, fxa_ua, "POST".clone(), "/api/v1/fpn/activate".clone(), bearer_header(access_token), [], MAX_BODY)
+    match reply_res {
+        .Err(err) => Result.Err(err),
+        .Ok(reply) => {
+            if response_denied(reply.clone()) is .Err(err) {
+                return Result.Err(err)
+            }
+            if reply.status < 200 || reply.status >= 300 {
+                return Result.Err(Denied.Other { status: reply.status })
+            }
+            Result.Ok(())
+        },
+    }
+}
+
+pub fn catalog_fetch(mut jar: Jar, relay: Relay) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let ep = Endpoint.parse(CATALOG_URL) ?? return Result.Err(Denied.Other { status: 0 })
+    client_send(ep, mut jar, relay, "".clone(), .Api, "GET".clone(), "".clone(), [], [], CATALOG_FILE_CAP)
+}
+
+pub fn guardian_mint(
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    access_token: str,
+) -> Result<Pass, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let first = guardian_pass(guardian.clone(), mut jar, relay.clone(), fxa_ua, access_token)
+    match first {
+        .Err(Denied.Token) => {
+            let act = guardian_activate(guardian.clone(), mut jar, relay.clone(), fxa_ua, access_token)
+            match act {
+                .Err(err) => Result.Err(err),
+                .Ok(_) => guardian_pass(guardian, mut jar, relay, fxa_ua, access_token),
+            }
+        },
+        other => other,
+    }
+}
+
+
+fn guardian_pass_renew(
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    access_token: str,
+) -> Result<Pass, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let reply_res = send_api(guardian, mut jar, relay, fxa_ua, "GET".clone(), "/api/v1/fpn/token".clone(), bearer_header(access_token), [], MAX_BODY)
+    match reply_res {
+        .Err(err) => Result.Err(err),
+        .Ok(reply) => {
+            if response_denied(reply.clone()) is .Err(err) {
+                return Result.Err(err)
+            }
+            if reply.status != 200 {
+                return Result.Err(Denied.Other { status: reply.status })
+            }
+            let token = match reply.field("token") {
+                .Some(v) => if v.len() > 0 { v } else { return Result.Err(Denied.Token) },
+                .None => return Result.Err(Denied.Token),
+            }
+            let field_exp: Option<u64> = match reply.field("expires_at") {
+                .Some(v) => parse_decimal(v.trim()),
+                .None => .None,
+            }
+            let expires_at: Option<u64> = match field_exp {
+                .Some(v) => if v > 0 { .Some(v) } else { jwt_expiry(token) },
+                .None => jwt_expiry(token),
+            }
+            let quota_remaining = reply.header_number("X-Quota-Remaining")
+            let quota_reset = reply.header_number("X-Quota-Reset")
+            let quota_limit = reply.header_number("X-Quota-Limit")
+            Result.Ok(Pass { token, expires_at, quota_remaining, quota_reset, quota_limit })
+        },
+    }
+}
+
+
+fn guardian_activate_renew(
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    access_token: str,
+) -> Result<(), Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let reply_res = send_api(guardian, mut jar, relay, fxa_ua, "POST".clone(), "/api/v1/fpn/activate".clone(), bearer_header(access_token), [], MAX_BODY)
+    match reply_res {
+        .Err(err) => Result.Err(err),
+        .Ok(reply) => {
+            if response_denied(reply.clone()) is .Err(err) {
+                return Result.Err(err)
+            }
+            if reply.status < 200 || reply.status >= 300 {
+                return Result.Err(Denied.Other { status: reply.status })
+            }
+            Result.Ok(())
+        },
+    }
+}
+
+
+fn guardian_mint_renew(
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    access_token: str,
+) -> Result<Pass, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let first = guardian_pass_renew(guardian.clone(), mut jar, relay.clone(), fxa_ua, access_token)
+    match first {
+        .Err(Denied.Token) => {
+            let act = guardian_activate_renew(guardian.clone(), mut jar, relay.clone(), fxa_ua, access_token)
+            match act {
+                .Err(err) => Result.Err(err),
+                .Ok(_) => guardian_pass_renew(guardian, mut jar, relay, fxa_ua, access_token),
+            }
+        },
+        other => other,
+    }
+}
+
+
+fn send_fxa_refresh(
+    fxa: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    method: str,
+    path: str,
+    extra: Vec<(str, str)>,
+    body: [u8],
+) -> Result<HttpReply, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    send_fxa(fxa, mut jar, relay, fxa_ua, method, path, extra, body)
+}
+
+fn verify_code_once(
+    fxa: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    session: str,
+    code: str,
+    method: Option<str>,
+) -> Result<(), Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Fs, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let body = code_body(code)
+    let totp = match method.clone() {
+        .Some(m) => m == "totp-2fa",
+        .None => false,
+    }
+    let path = if totp { "/session/verify/totp".clone() } else { "/session/verify_code".clone() }
+    let last: Denied = Denied.Unreachable { why: "no Firefox Accounts host".clone() }
+    for ep in fxa_attempts(fxa) {
+        let now = epoch_secs()
+        let creds = hawk_credentials(session) ?? return Result.Err(Denied.Token)
+        let nonce_str = nonce() ?? return Result.Err(Denied.Token)
+        let signed = signed_header("POST", endpoint_url(ep.clone(), path), ep.host, ep.port, body.bytes(), now, nonce_str, creds.0, creds.1)
+        let extra: Vec<(str, str)> = [
+            ("Content-Type".clone(), JSON_ACCEPT.clone()),
+            ("Authorization".clone(), signed),
+        ]
+        let reply_res = send_fxa(ep.clone(), mut jar, relay.clone(), fxa_ua, "POST".clone(), path.clone(), extra, body.bytes())
+        match reply_res {
+            .Err(err) => {
+                if host_may_fallback(err.clone()) {
+                    last = err
+                    continue
+                }
+                return Result.Err(err)
+            },
+            .Ok(reply) => {
+                if response_denied(reply.clone()) is .Err(err) {
+                    return Result.Err(err)
+                }
+                if reply.status < 200 || reply.status >= 300 {
+                    let err = Denied.Other { status: reply.status }
+                    if host_may_fallback(err.clone()) {
+                        last = err
+                        continue
+                    }
+                    return Result.Err(err)
+                }
+                if totp {
+                    let ok = match reply.field("success") {
+                        .Some(v) => v == "true",
+                        .None => false,
+                    }
+                    if !ok {
+                        return Result.Err(Denied.Token)
+                    }
+                }
+                return Result.Ok(())
+            },
+        }
+    }
+    Result.Err(last)
+}
+
+fn persist_auth(tf: Option<TokenFile>, auth: Option<Auth>, pending: Option<str>, method: Option<str>, expected_refresh: Option<str>) needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    match tf {
+        .Some(file) => {
+            let saved = TokenFile.save_pending(file, auth, pending, method, expected_refresh)
+            if !saved {
+                std.sys.Stdio.eprintln("foxy: the session could not be saved")
+            }
+        },
+        .None => {},
+    }
+}
+
+pub enum AccountOutcome {
+    Pass { pass: Pass, auth: Auth },
+    NeedsCode { email: str },
+}
+
+pub struct RenewalSetup {
+    pub fxa: Endpoint,
+    pub guardian: Endpoint,
+    pub relay: Relay,
+    pub fxa_ua: str,
+    pub tf: Option<TokenFile>,
+    pub auth: Auth,
+}
+
+pub fn confirm_code(
+    fxa: Endpoint,
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    tf: Option<TokenFile>,
+    session: str,
+    method: Option<str>,
+    code_raw: str,
+) -> Result<(Pass, Auth), Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let code = sanitize_code(code_raw)
+    if code.len() == 0 {
+        return Result.Err(Denied.Token)
+    }
+    let cb: [u8] = code
+    for i in 0..cb.len() {
+        if cb[i] < '0' || cb[i] > '9' {
+            return Result.Err(Denied.Token)
+        }
+    }
+    let verified = verify_code_once(fxa.clone(), mut jar, relay.clone(), fxa_ua, session.clone(), code, method)
+    if verified is .Err(err) {
+        return Result.Err(err)
+    }
+    let now = epoch_secs()
+    let auth = match fxa_token(fxa.clone(), mut jar, relay.clone(), fxa_ua, .Some(session.clone()), .None, now) {
+        .Ok(a) => a,
+        .Err(err) => return Result.Err(err),
+    }
+    persist_auth(tf, .Some(auth.clone()), .None, .None, .None)
+    let minted = guardian_mint(guardian, mut jar, relay, fxa_ua, auth.access_token.clone())
+    match minted {
+        .Ok(pass) => Result.Ok((pass, auth)),
+        .Err(err) => Result.Err(err.clone()),
+    }
+}
+
+fn refresh_auth(
+    fxa: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    tf: Option<TokenFile>,
+    stale: Auth,
+    forced: bool,
+) -> Result<Auth, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let now = epoch_secs()
+    let base = stale.clone()
+    match tf {
+        .Some(file) => match TokenFile.load(file) {
+            .Some(sess) => match sess.auth {
+                .Some(fresh) => {
+                    if fresh.access_token != stale.access_token {
+                        base = fresh
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    if base.valid_at(now) && (!forced || base.access_token != stale.access_token) {
+        return Result.Ok(base)
+    }
+    let fresh_res = fxa_token(fxa.clone(), mut jar, relay.clone(), fxa_ua, .None, .Some(base.refresh_token.clone()), now)
+    let fresh = match fresh_res {
+        .Ok(a) => a.clone(),
+        .Err(Denied.Token) => {
+            // A rotating refresh token may have been spent by a sibling lane and written back.
+            let adopted: Option<Auth> = .None
+            let tries: u64 = 0
+            if tf is .Some(file) {
+                while tries < 5 && adopted is .None {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+                    if TokenFile.load(file) is .Some(sess) {
+                        if sess.auth is .Some(fresh_auth) {
+                            if fresh_auth.access_token != base.access_token && fresh_auth.valid_at(epoch_secs()) {
+                                adopted = .Some(fresh_auth.clone())
+                            }
+                        }
+                    }
+                    tries += 1
+                }
+            }
+            match adopted {
+                .Some(a) => a,
+                .None => return Result.Err(Denied.Token),
+            }
+        },
+        .Err(err) => return Result.Err(err),
+    }
+    let expected: Option<str> = if base.refresh_token.len() > 0 { .Some(base.refresh_token.clone()) } else { .None }
+    persist_auth(tf, .Some(fresh.clone()), .None, .None, expected)
+    Result.Ok(fresh.clone())
+}
+
+
+fn refresh_auth_renew(
+    fxa: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    tf: Option<TokenFile>,
+    stale: Auth,
+    forced: bool,
+) -> Result<Auth, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let now = epoch_secs()
+    let base = stale.clone()
+    match tf {
+        .Some(file) => match TokenFile.load(file) {
+            .Some(sess) => match sess.auth {
+                .Some(fresh) => {
+                    if fresh.access_token != stale.access_token {
+                        base = fresh
+                    }
+                },
+                .None => {},
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    if base.valid_at(now) && (!forced || base.access_token != stale.access_token) {
+        return Result.Ok(base)
+    }
+    let fresh_res = fxa_token_renew(fxa.clone(), mut jar, relay.clone(), fxa_ua, .None, .Some(base.refresh_token.clone()), now)
+    let fresh = match fresh_res {
+        .Ok(a) => a.clone(),
+        .Err(Denied.Token) => {
+            // A rotating refresh token may have been spent by a sibling lane and written back.
+            let adopted: Option<Auth> = .None
+            let tries: u64 = 0
+            if tf is .Some(file) {
+                while tries < 5 && adopted is .None {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000i64 })
+                    if TokenFile.load(file) is .Some(sess) {
+                        if sess.auth is .Some(fresh_auth) {
+                            if fresh_auth.access_token != base.access_token && fresh_auth.valid_at(epoch_secs()) {
+                                adopted = .Some(fresh_auth.clone())
+                            }
+                        }
+                    }
+                    tries += 1
+                }
+            }
+            match adopted {
+                .Some(a) => a,
+                .None => return Result.Err(Denied.Token),
+            }
+        },
+        .Err(err) => return Result.Err(err),
+    }
+    let expected: Option<str> = if base.refresh_token.len() > 0 { .Some(base.refresh_token.clone()) } else { .None }
+    persist_auth(tf, .Some(fresh.clone()), .None, .None, expected)
+    Result.Ok(fresh.clone())
+}
+
+pub fn ensure_pass(
+    fxa: Endpoint,
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    tf: Option<TokenFile>,
+    email: str,
+    password: str,
+    code: str,
+    session_token: str,
+) -> Result<AccountOutcome, Denied>
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let session: Option<Session> = match tf {
+        .Some(file) => TokenFile.load(file),
+        .None => .None,
+    };
+    let pending: Option<str> = .None
+    let pending_method: Option<str> = .None
+    let auth_opt: Option<Auth> = .None
+    match session {
+        .Some(sess) => {
+            if sess.pending is .Some(_) {
+                pending = sess.pending
+                pending_method = sess.pending_method
+            } else {
+                auth_opt = sess.auth
+            }
+        },
+        .None => {},
+    }
+    if pending is .Some(session_token) {
+        if code.len() > 0 {
+            match confirm_code(fxa, guardian, mut jar, relay.clone(), fxa_ua, tf, session_token, pending_method, code) {
+                .Ok(pair) => return Result.Ok(AccountOutcome.Pass { pass: pair.0, auth: pair.1 }),
+                .Err(err) => return Result.Err(err),
+            }
+        }
+        return Result.Ok(AccountOutcome.NeedsCode { email: email.clone() })
+    }
+    let now = epoch_secs()
+    let need_login = match auth_opt {
+        .Some(a) => a.access_token.len() == 0 && a.refresh_token.len() == 0,
+        .None => true,
+    }
+    if need_login && session_token.len() > 0 {
+        match fxa_token(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), .Some(session_token.clone()), .None, now) {
+            .Ok(auth) => {
+                persist_auth(tf, .Some(auth.clone()), .None, .None, .None)
+                auth_opt = .Some(auth)
+            },
+            .Err(err) => {
+                if email.len() == 0 || password.len() == 0 {
+                    return Result.Err(err)
+                }
+            },
+        }
+    }
+    let still_login = match auth_opt {
+        .Some(a) => a.access_token.len() == 0 && a.refresh_token.len() == 0,
+        .None => true,
+    }
+    if still_login {
+        if email.len() == 0 || password.len() == 0 {
+            return Result.Err(Denied.Token)
+        }
+        let login = fxa_login(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), email, password)
+        let outcome = match login {
+            .Ok(o) => o,
+            .Err(err) => return Result.Err(err),
+        };
+        let method_2fa = match outcome.method {
+            .Some(m) => ends_with_fold(m, "-2fa"),
+            .None => false,
+        };
+        if !outcome.verified && method_2fa {
+            persist_auth(tf, .None, .Some(outcome.session), outcome.method, .None)
+            return Result.Ok(AccountOutcome.NeedsCode { email: email.clone() })
+        }
+        let auth = match fxa_token(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), .Some(outcome.session), .None, now) {
+            .Ok(a) => a,
+            .Err(err) => return Result.Err(err),
+        };
+        persist_auth(tf, .Some(auth.clone()), .None, .None, .None)
+        auth_opt = .Some(auth)
+    }
+    let auth = match auth_opt {
+        .Some(a) => a,
+        .None => return Result.Err(Denied.Token),
+    }
+    let current: Result<Auth, Denied> = if auth.valid_at(now) {
+        Result.Ok(auth.clone())
+    } else if auth.refresh_token.len() > 0 {
+        refresh_auth(fxa.clone(), mut jar, relay.clone(), fxa_ua, tf, auth.clone(), false)
+    } else {
+        Result.Err(Denied.Token)
+    };
+    let active = match current {
+        .Ok(a) => a,
+        .Err(err) => return Result.Err(err),
+    };
+    let mint = guardian_mint(guardian.clone(), mut jar, relay.clone(), fxa_ua.clone(), active.access_token.clone())
+    match move mint {
+        .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass: pass.clone(), auth: active.clone() }),
+        .Err(Denied.Token) if active.refresh_token.len() > 0 => {
+            let fresh = refresh_auth(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), tf, active, true)
+            let refreshed = match fresh {
+                .Ok(a) => a,
+                .Err(err) => return Result.Err(err),
+            };
+            match move guardian_mint(guardian, mut jar, relay, fxa_ua, refreshed.access_token.clone()) {
+                .Ok(pass) => Result.Ok(AccountOutcome.Pass { pass: pass.clone(), auth: refreshed.clone() }),
+                .Err(_) => Result.Err(Denied.Pass),
+            }
+        },
+        .Err(err) => Result.Err(err.clone()),
+    }
+}
+
+pub fn renew_pass(
+    fxa: Endpoint,
+    guardian: Endpoint,
+    mut jar: Jar,
+    relay: Relay,
+    fxa_ua: str,
+    tf: Option<TokenFile>,
+    auth: Auth,
+) -> (Auth, Result<(Pass, Auth), Denied>)
+    needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.os.Libc, tls.Tls, FoxyCrypto } {
+    let original = auth.clone()
+    let now = epoch_secs()
+    let active = if auth.valid_at(now) {
+        auth.clone()
+    } else if auth.refresh_token.len() > 0 {
+        match refresh_auth_renew(fxa.clone(), mut jar, relay.clone(), fxa_ua.clone(), tf.clone(), auth.clone(), false) {
+            .Ok(a) => a,
+            .Err(err) => return (original, Result.Err(err)),
+        }
+    } else {
+        return (original, Result.Err(Denied.Token))
+    };
+    let minted = guardian_mint_renew(guardian.clone(), mut jar, relay.clone(), fxa_ua.clone(), active.access_token.clone())
+    match move minted {
+        .Ok(pass) => (active.clone(), Result.Ok((pass.clone(), active.clone()))),
+        .Err(Denied.Token) if active.refresh_token.len() > 0 => {
+            let retry_relay = relay.clone()
+            let fallback = active.clone()
+            let fresh = match refresh_auth_renew(fxa, mut jar, relay, fxa_ua.clone(), tf, active.clone(), true) {
+                .Ok(a) => a,
+                .Err(err) => return (fallback, Result.Err(err)),
+            };
+            match move guardian_mint_renew(guardian, mut jar, retry_relay, fxa_ua, fresh.access_token.clone()) {
+                .Ok(pass) => (fresh.clone(), Result.Ok((pass.clone(), fresh.clone()))),
+                .Err(_) => (fresh.clone(), Result.Err(Denied.Pass)),
+            }
+        },
+        .Err(err) => (active.clone(), Result.Err(move err)),
+    }
+}

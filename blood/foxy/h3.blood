@@ -1,0 +1,678 @@
+namespace foxy
+
+/// One HTTP/3 CONNECT tunnel over a reusable QUIC connection.
+pub linear struct H3Tunnel {
+    priv cli: http.h3.Client,
+    priv stream: u64,
+    pub edge_host: str,
+    pub edge_port: u16,
+    pub edge_dial: str,
+    pub opened_ns: u64,
+    pub idle_ns: u64,
+}
+
+pub fn h3_edge_addr(host: str, port: u16, dial: str) -> Result<std.sys.SocketAddr, FoxyError>
+    needs { std.sys.Dns } {
+    if dial.len() > 0 {
+        let parsed: Result<std.sys.SocketAddr, std.Malformed> = try {
+            Result.Ok(std.sys.SocketAddr.parse(dial.trim())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match parsed {
+            .Ok(addr) => return Result.Ok(addr),
+            .Err(_) => return Result.Err(msg("h3: edge address $dial is not IP:PORT")),
+        }
+    }
+    let ips: Result<Vec<str>, std.sys.DnsError> = try {
+        Result.Ok(std.sys.Dns.resolve(host)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let resolved = match ips {
+        .Ok(v) => v,
+        .Err(_) => return Result.Err(msg("h3: cannot resolve $host")),
+    }
+    let addrs: Result<Vec<std.sys.SocketAddr>, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.from_dns(resolved, port)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match addrs {
+        .Ok(v) => match v.get_view(0) {
+            .Some(a) => Result.Ok(a.clone()),
+            .None => Result.Err(msg("h3: $host resolved to no address")),
+        },
+        .Err(_) => Result.Err(msg("h3: bad address for $host")),
+    }
+}
+
+fn h3_status_of(headers: Vec<http.h3.Header>) -> u16 {
+    for h in headers {
+        if h.name == ":status" {
+            let b: [u8] = h.value
+            if b.len() != 3 {
+                return 0u16
+            }
+            if b[0] < '0' || b[0] > '9' || b[1] < '0' || b[1] > '9' || b[2] < '0' || b[2] > '9' {
+                return 0u16
+            }
+            let code = (b[0] - '0').to_u64() * 100u64 + (b[1] - '0').to_u64() * 10u64 + (b[2] - '0').to_u64()
+            return code.to_u16()
+        }
+    }
+    0u16
+}
+
+pub fn open_h3_tunnel(
+    edge_host: str,
+    edge_port: u16,
+    dial: str,
+    target: str,
+    pass: str,
+    upstream: Option<Upstream>,
+    head_timeout_ms: u64,
+) -> H3Tunnel
+    needs { quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { FoxyError } {
+    if upstream is .Some(_) {
+        fail msg("h3: --upstream is not carried by QUIC")
+    }
+    let addr = match h3_edge_addr(edge_host, edge_port, dial) {
+        .Ok(a) => a,
+        .Err(e) => fail e,
+    }
+    let qcfg = quic.ClientConfig {
+        server_name: edge_host.clone(),
+        alpn: ["h3"],
+        ca_pem: .None,
+        ca_file: .None,
+        verify: .VerifyPeer,
+        transport: quic.TransportConfig {
+            handshake_timeout_ms: head_timeout_ms,
+            max_idle_timeout_ms: 300_000u64,
+            max_udp_payload_size: 1350u64,
+            congestion_control: quic.CongestionControl.Bbr,
+            initial_max_data: 16_777_216u64,
+            initial_max_stream_data_bidi_local: 4_194_304u64,
+            initial_max_stream_data_bidi_remote: 4_194_304u64,
+            initial_max_stream_data_uni: 4_194_304u64,
+        },
+    }
+    let h3cfg = http.h3.Config {
+        settings: http.h3.Settings { enable_connect_protocol: true },
+    }
+    let deadline = std.sys.Clock.now() + head_timeout_ms * 1_000_000u64
+    let label = make_authority(edge_host, edge_port)
+    open_h3_with_config(addr, label, qcfg, h3cfg, target, pass, deadline, edge_host, edge_port, dial)?
+}
+
+fn h3_open_connect_stream(
+    mut cli: http.h3.Client,
+    target: str,
+    pass: str,
+    deadline: u64,
+) -> u64
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { FoxyError } {
+    let auth = std.text.concat("Bearer ", pass.clone())
+    let headers: Vec<http.h3.Header> = [
+        http.h3.Header.new(":method", "CONNECT"),
+        http.h3.Header.new(":authority", target.clone()),
+        http.h3.Header.new("proxy-authorization", auth),
+    ]
+    let sid = cli.send_headers(headers, false) catch {
+        e => {
+            fail FoxyError.Io
+        }
+    }
+    let status: u16 = 0u16
+    let got_headers = false
+    while !got_headers {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail FoxyError.Io
+        }
+        let rem_ms = (deadline - now) / 1_000_000u64
+        let wait_ms = if rem_ms > 50u64 { 50u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        let driven: Result<(), http.h3.Error> = try {
+            cli.drive_once(wait_ms)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match driven {
+            .Ok(_) => {},
+            .Err(e) => {
+                fail FoxyError.Io
+            },
+        }
+        while cli.next_event() is .Some(ev) {
+            match ev {
+                .Headers { stream_id, headers, .. } => {
+                    if stream_id.raw() == sid.raw() {
+                        let s = h3_status_of(headers)
+                        if s != 0u16 {
+                            status = s
+                            got_headers = true
+                        }
+                    }
+                },
+                .Data { stream_id, data, .. } => {
+                    let same = stream_id.raw() == sid.raw()
+                    cli.recycle_buf(move data)
+                    if same && !got_headers {
+                        fail FoxyError.Frame
+                    }
+                },
+                .Closed { is_application, code } => {
+                    let _ = is_application
+                    let _ = code
+                    fail FoxyError.Stream
+                },
+                .StreamReset { stream_id, error_code } => {
+                    let _ = error_code
+                    if stream_id.raw() == sid.raw() {
+                        fail FoxyError.Stream
+                    }
+                },
+                .Datagram { data, .. } => {
+                    cli.recycle_buf(move data)
+                },
+                .Finished { stream_id } => {
+                    if stream_id.raw() == sid.raw() && !got_headers {
+                        fail FoxyError.Stream
+                    }
+                },
+                .SettingsReceived { .. } => {},
+                .InformationalHeaders { .. } => {},
+                .Trailers { .. } => {},
+                .GoAway { id } => {
+                    if sid.raw() >= id {
+                        fail FoxyError.Stream
+                    }
+                },
+            }
+        }
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail FoxyError.Rejected { status }
+    }
+    sid.raw()
+}
+
+fn open_h3_with_config(
+    addr: std.sys.SocketAddr,
+    label: str,
+    qcfg: quic.ClientConfig,
+    h3cfg: http.h3.Config,
+    target: str,
+    pass: str,
+    deadline: u64,
+    edge_host: str,
+    edge_port: u16,
+    edge_dial: str,
+) -> H3Tunnel
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { FoxyError } {
+    let _ = label
+    let cli = http.h3.Client.connect(addr, qcfg, h3cfg) catch {
+        e => fail FoxyError.Io
+    }
+    errdefer cli.destroy()
+    let stream = h3_open_connect_stream(mut cli, target, pass, deadline)?
+    H3Tunnel {
+        cli,
+        stream,
+        edge_host: edge_host.clone(),
+        edge_port,
+        edge_dial: edge_dial.clone(),
+        opened_ns: std.sys.Clock.now(),
+        idle_ns: 0u64,
+    }
+}
+
+pub fn h3_open_stream_on(
+    move h: H3Tunnel,
+    target: str,
+    pass: str,
+    deadline: u64,
+) -> H3Tunnel
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { FoxyError } {
+    let H3Tunnel { cli, stream: _, edge_host, edge_port, edge_dial, opened_ns, idle_ns } = move h
+    let _ = idle_ns
+    let closed = cli.is_closed()
+    if closed {
+        cli.destroy()
+        fail FoxyError.Stream
+    }
+    let res: Result<u64, FoxyError> = try {
+        Result.Ok(h3_open_connect_stream(mut cli, target, pass, deadline)?)
+    } catch {
+        err => Result.Err(err)
+    }
+    match res {
+        .Ok(stream) => {
+            H3Tunnel {
+                cli,
+                stream,
+                edge_host,
+                edge_port,
+                edge_dial,
+                opened_ns,
+                idle_ns: 0u64,
+            }
+        },
+        .Err(err) => {
+            cli.destroy()
+            fail err
+        },
+    }
+}
+
+pub fn H3Tunnel.close(move h: H3Tunnel) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3Tunnel { cli, .. } = move h
+    cli.close(http.h3.ERR_NO_ERROR, "done")
+}
+
+const H3_TX_AHEAD_MAX: u64 = 1_048_576u64
+const H3_ACTIVE_NS: u64 = 100_000_000u64
+
+fn h3_try_fin(mut cli: http.h3.Client, sid: quic.StreamId) -> bool needs { quic.Native } {
+    let done: Result<(), http.h3.Error> = try {
+        cli.send_data(sid, [], true)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match done {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn H3Tunnel.relay_session(
+    move h: H3Tunnel,
+    move client: std.os.Fd,
+    move prefix: Vec<u8>,
+    mut rx: std.bytes.Bytes,
+    mut out: Vec<u8>,
+) -> Option<H3Tunnel>
+    needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let H3Tunnel { cli, stream, edge_host, edge_port, edge_dial, opened_ns, idle_ns } = move h
+    let _ = idle_ns
+    let sid_res: Result<quic.StreamId, quic.Error> = try {
+        Result.Ok(quic.StreamId.from_raw(stream)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let sid = match sid_res {
+        .Ok(v) => v,
+        .Err(_) => {
+            cli.close(http.h3.ERR_NO_ERROR, "bad stream")
+            std.sys.Net.close_quiet(move client)
+            return .None
+        },
+    }
+    if prefix.len() > 0 {
+        let sent: Result<(), http.h3.Error> = try {
+            cli.send_data(sid, prefix.view_of(), false)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match sent {
+            .Ok(_) => {},
+            .Err(_) => {
+                cli.close(http.h3.ERR_NO_ERROR, "write failed")
+                std.sys.Net.close_quiet(move client)
+                return .None
+            },
+        }
+    }
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let poll = match poll_res {
+        .Ok(p) => p,
+        .Err(_) => {
+            cli.close(http.h3.ERR_NO_ERROR, "poll failed")
+            std.sys.Net.close_quiet(move client)
+            return .None
+        },
+    }
+    let reg: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.register_fd(
+            mut poll,
+            client.borrow(),
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match reg {
+        .Ok(_) => {},
+        .Err(_) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            cli.close(http.h3.ERR_NO_ERROR, "poll register failed")
+            std.sys.Net.close_quiet(move client)
+            return .None
+        },
+    }
+    let client_open = true
+    let remote_open = true
+    let local_end = false
+    let failed = false
+    let dead = false
+    let retired = false
+    let sent_base = cli.stats().bytes_sent
+    let fed = 0u64
+    let events: Vec<std.sys.PollEvent> = []
+    while (client_open || remote_open) && !failed && !dead {
+        let client_ready = false
+        if client_open {
+            let can_feed = true
+            if fed >= H3_TX_AHEAD_MAX {
+                let sent_now = cli.stats().bytes_sent
+                let wire = if sent_now >= sent_base { sent_now - sent_base } else { 0u64 }
+                if fed >= wire + H3_TX_AHEAD_MAX {
+                    can_feed = false
+                }
+            }
+            if can_feed {
+                let waited: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Poll.wait(mut poll, mut events, .Some(0u64))?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match waited {
+                    .Err(_) => {
+                        failed = true
+                    },
+                    .Ok(n) => {
+                        if n > 0 {
+                            let readable = false
+                            for ev in events {
+                                if ev.readable || ev.hangup || ev.error {
+                                    readable = true
+                                }
+                            }
+                            if readable {
+                                client_ready = true
+                                rx.clear()
+                                let rr: Result<u64, std.sys.IoError> = try {
+                                    Result.Ok(std.sys.Net.recv_upto(client, mut rx, 131_072)?)
+                                } catch {
+                                    err => Result.Err(err)
+                                }
+                                let eof = false
+                                match rr {
+                                    .Err(_) => {
+                                        eof = true
+                                    },
+                                    .Ok(n) => {
+                                        if n == 0 {
+                                            eof = true
+                                        } else {
+                                            fed += n
+                                            let sent: Result<(), http.h3.Error> = try {
+                                                cli.send_data(sid, rx.view_of(), false)?
+                                                Result.Ok(())
+                                            } catch {
+                                                e => Result.Err(e),
+                                            }
+                                            match sent {
+                                                .Ok(_) => {},
+                                                .Err(_) => {
+                                                    failed = true
+                                                },
+                                            }
+                                        }
+                                    },
+                                }
+                                if eof {
+                                    if h3_try_fin(mut cli, sid) {
+                                        local_end = true
+                                    } else {
+                                        failed = true
+                                    }
+                                    client_open = false
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+        if !failed && !dead {
+            let idle_ms: u64 = if client_open { 1u64 } else { 20u64 }
+            let wait_ms: u64 = if client_ready { 0u64 } else { idle_ms }
+            let driven: Result<(), http.h3.Error> = try {
+                cli.drive_once(wait_ms)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            match driven {
+                .Ok(_) => {},
+                .Err(_) => {
+                    if cli.is_closed() {
+                        dead = true
+                    } else {
+                        failed = true
+                    }
+                },
+            }
+            if !failed && !dead {
+                while cli.next_event() is .Some(ev) {
+                    match ev {
+                        .Data { stream_id, data, fin } => {
+                            let same = stream_id.raw() == stream
+                            if same && data.len() > 0 && !failed {
+                                if data.len() >= 16_384u64 {
+                                    if out.len() > 0 {
+                                        if !client_write_all(client, out.view_of()) {
+                                            failed = true
+                                        }
+                                        out.clear()
+                                    }
+                                    if !failed && !client_write_all(client, data.view_of()) {
+                                        failed = true
+                                    }
+                                } else {
+                                    if out.len() == 0 {
+                                        out.reserve(65_536u64)
+                                    }
+                                    out.push_bytes(data.view_of())
+                                    if out.len() >= 131_072u64 {
+                                        if !client_write_all(client, out.view_of()) {
+                                            failed = true
+                                        }
+                                        out.clear()
+                                    }
+                                }
+                            }
+                            cli.recycle_buf(move data)
+                            if same && fin {
+                                remote_open = false
+                            }
+                        },
+                        .Headers { stream_id, fin, .. } => {
+                            if stream_id.raw() == stream && fin {
+                                remote_open = false
+                            }
+                        },
+                        .Finished { stream_id } => {
+                            if stream_id.raw() == stream {
+                                remote_open = false
+                            }
+                        },
+                        .StreamReset { stream_id, .. } => {
+                            if stream_id.raw() == stream {
+                                remote_open = false
+                                failed = true
+                            }
+                        },
+                        .Closed { .. } => {
+                            failed = true
+                            dead = true
+                        },
+                        .Datagram { data, .. } => {
+                            cli.recycle_buf(move data)
+                        },
+                        .SettingsReceived { .. } => {},
+                        .InformationalHeaders { .. } => {},
+                        .Trailers { .. } => {},
+                        .GoAway { id } => {
+                            if stream >= id {
+                                failed = true
+                            } else {
+                                retired = true
+                            }
+                        },
+                    }
+                }
+            }
+            if out.len() > 0 && !failed && !dead {
+                if !client_write_all(client, out.view_of()) {
+                    failed = true
+                }
+                out.clear()
+            }
+        }
+        if !remote_open {
+            client_open = false
+        }
+    }
+    if !failed && !dead && !local_end {
+        let done: Result<(), http.h3.Error> = try {
+            cli.send_data(sid, [], true)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        match done {
+            .Ok(_) => local_end = true,
+            .Err(_) => {
+                failed = true
+            },
+        }
+    }
+    if !failed && !dead {
+        let flushed: Result<(), http.h3.Error> = try {
+            cli.flush()?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        if flushed is .Err(_) {
+            failed = true
+        }
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    let _shut: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.shutdown_write(client)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let conn_ok = !dead && !retired && !cli.is_closed()
+    if !conn_ok {
+        cli.close(http.h3.ERR_NO_ERROR, "relay failed")
+        std.sys.Net.close_quiet(move client)
+        .None
+    } else {
+        if failed || remote_open || !local_end {
+            cli.cancel_stream(sid, http.h3.ERR_REQUEST_CANCELLED)
+        }
+        std.sys.Net.close_quiet(move client)
+        .Some(H3Tunnel {
+            cli,
+            stream,
+            edge_host,
+            edge_port,
+            edge_dial,
+            opened_ns,
+            idle_ns: 0u64,
+        })
+    }
+}
+
+pub fn H3Tunnel.relay(
+    move h: H3Tunnel,
+    move client: std.os.Fd,
+    move prefix: Vec<u8>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131_072u64)
+    let out: Vec<u8> = Vec.with_capacity(131_072u64)
+    match h.relay_session(client, prefix, mut rx, mut out) {
+        .Some(back) => back.close(),
+        .None => {},
+    }
+}
+
+pub fn H3Tunnel.relay_pooled(
+    move h: H3Tunnel,
+    move client: std.os.Fd,
+    move prefix: Vec<u8>,
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let RelayBufs { rx, out, scratch } = pool_take_bufs(pool)
+    let back = h.relay_session(client, prefix, mut rx, mut out)
+    pool_put_bufs(pool, RelayBufs { rx, out, scratch })
+    match back {
+        .Some(hold) => pool_put_h3(pool, move hold),
+        .None => {},
+    }
+}
+
+pub fn dial_h3_target(cfg: FrontConfig, target: str) -> Result<H3Tunnel, FoxyError>
+    needs {
+        quic.Native, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sys.Stdio,
+    } {
+    if cfg.upstream is .Some(_) {
+        let blocked: FoxyError = FoxyError.Message { text: "h3: --upstream is not carried by QUIC".clone() }
+        std.sys.Stdio.eprintln("foxy: dial $target failed: h3: --upstream is not carried by QUIC")
+        return Result.Err(blocked)
+    }
+    let last: FoxyError = FoxyError.Message { text: "no edge".clone() }
+    let n = cfg.candidates.len()
+    let ci: u64 = 0
+    while ci < n {
+        let edge = cfg.candidates[ci]
+        let attempt: u64 = 0
+        while attempt < 8 {
+            let res: Result<H3Tunnel, FoxyError> = try {
+                Result.Ok(open_h3_tunnel(
+                    edge.host,
+                    edge.port,
+                    edge.dial,
+                    target.clone(),
+                    cfg.pass.clone(),
+                    cfg.upstream.clone(),
+                    5000,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match res {
+                .Ok(t) => return Result.Ok(t),
+                .Err(err) => {
+                    last = err
+                    attempt += 1
+                    if attempt < 8 {
+                        std.sys.Clock.sleep(std.time.Duration { ns: 250_000_000i64 })
+                    }
+                },
+            }
+        }
+        ci += 1
+    }
+    let text = error_text(last)
+    std.sys.Stdio.eprintln("foxy: dial $target failed: $text")
+    Result.Err(last)
+}

@@ -1,0 +1,653 @@
+namespace foxy
+
+// The saved catalogue list and `location` validation mirror the reference CLI:
+// `foxy-locations.jsonl` keeps every catalogue row with its `ms` field stripped,
+// and the listing groups rows by uppercased country and city, REC first.
+
+struct LocationPlace {
+    pub edges: u64,
+    pub best: Option<u64>,
+    pub measured: bool,
+}
+
+struct LocationCity {
+    pub city: str,
+    pub place: LocationPlace,
+}
+
+struct LocationCountry {
+    pub country: str,
+    pub cities: Vec<LocationCity>,
+}
+
+struct LocationCatalogue {
+    pub countries: Vec<LocationCountry>,
+    pub total: u64,
+    pub measured: bool,
+    pub saved: str,
+}
+
+struct ParsedLocationLine {
+    pub country: str,
+    pub city: str,
+    pub has_ms: bool,
+    pub ms: Option<u64>,
+    pub normalized: str,
+}
+
+fn loc_key_is_ms(raw: [u8]) -> bool {
+    raw.len() == 2 && raw[0] == 'm' && raw[1] == 's'
+}
+
+fn parse_location_line(line: str) -> Option<ParsedLocationLine> {
+    let bytes: [u8] = line
+    let stream = std.json.Cursor.new(bytes)
+    let first: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+        Result.Ok(stream.next_doc()?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let doc = match first {
+        .Ok(.Some(d)) => d,
+        _ => return .None,
+    };
+    let tail: Result<Option<std.json.Cursor>, std.json.Bad> = try {
+        Result.Ok(stream.next_doc()?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match tail {
+        .Ok(.None) => {},
+        _ => return .None,
+    }
+    let kind_opt: Option<std.json.Kind> = try {
+        .Some(doc.kind()?)
+    } catch {
+        _ => .None,
+    };
+    let kind = match kind_opt {
+        .Some(k) => k,
+        .None => return .None,
+    };
+    if kind is .Object {
+        let out = std.text.with_capacity(line.len())
+        let first_field = true
+        let country = "".clone()
+        let city = "".clone()
+        let has_ms = false
+        let ms: Option<u64> = .None
+        let obj = doc
+        loop {
+            let next: Result<Option<std.json.Field>, std.json.Bad> = try {
+                Result.Ok(obj.next_field()?)
+            } catch {
+                err => Result.Err(err),
+            };
+            let field = match next {
+                .Ok(.Some(f)) => f,
+                .Ok(.None) => break,
+                .Err(_) => return .None,
+            };
+            let key = std.text.from_utf8_lossy(field.key_raw)
+            if loc_key_is_ms(field.key_raw) {
+                has_ms = true
+                let n_opt: Option<u64> = try {
+                    .Some(field.value.as_u64()?)
+                } catch {
+                    _ => .None,
+                };
+                ms = n_opt
+                continue
+            }
+            if key == "country" {
+                let s_opt: Option<str> = try {
+                    .Some(field.value.as_str()?)
+                } catch {
+                    _ => .None,
+                };
+                country = match s_opt {
+                    .Some(v) => v,
+                    .None => "".clone(),
+                }
+            } else if key == "city" {
+                let s_opt: Option<str> = try {
+                    .Some(field.value.as_str()?)
+                } catch {
+                    _ => .None,
+                };
+                city = match s_opt {
+                    .Some(v) => v,
+                    .None => "".clone(),
+                }
+            }
+            let raw_opt: Option<[u8]> = try {
+                .Some(field.value.raw()?)
+            } catch {
+                _ => .None,
+            };
+            let raw = match raw_opt {
+                .Some(v) => v,
+                .None => return .None,
+            };
+            if !first_field {
+                out.push(",")
+            }
+            first_field = false
+            out.push("\"")
+            out.push(key)
+            out.push("\":")
+            out.push(std.text.from_utf8_lossy(raw))
+        }
+        let wrapped = std.text.concat("{", std.text.concat(out, "}"))
+        return .Some(ParsedLocationLine {
+            country: country,
+            city: city,
+            has_ms: has_ms,
+            ms: ms,
+            normalized: wrapped,
+        })
+    }
+    let raw_opt: Option<[u8]> = try {
+        .Some(doc.raw()?)
+    } catch {
+        _ => .None,
+    };
+    match raw_opt {
+        .Some(v) => .Some(ParsedLocationLine {
+            country: "".clone(),
+            city: "".clone(),
+            has_ms: false,
+            ms: .None,
+            normalized: std.text.from_utf8_lossy(v),
+        }),
+        .None => .None,
+    }
+}
+
+fn loc_upper(text: str) -> str {
+    std.text.ascii_upper_str(text)
+}
+
+fn loc_cmp_less(a: str, b: str) -> bool {
+    std.text.cmp(a, b) is .Less
+}
+
+fn loc_record_reading(place: LocationPlace, reading: Option<u64>, has_reading: bool) -> LocationPlace {
+    let best = place.best
+    match reading {
+        .Some(ms) => {
+            best = match best {
+                .Some(cur) => if ms < cur { .Some(ms) } else { .Some(cur) },
+                .None => .Some(ms),
+            }
+        },
+        .None => {},
+    }
+    LocationPlace { edges: place.edges + 1, best: best, measured: place.measured || has_reading }
+}
+
+fn loc_update_city(mut cities: Vec<LocationCity>, city: str, reading: Option<u64>, has_reading: bool) {
+    let n = cities.len()
+    let i: u64 = 0
+    while i < n {
+        let row_opt = cities.get_view(i)
+        let row_city = match row_opt {
+            .Some(row) => row.city.clone(),
+            .None => "".clone(),
+        };
+        if row_city == city {
+            let row_place = match cities.get_view(i) {
+                .Some(row) => row.place,
+                .None => LocationPlace { edges: 0, best: .None, measured: false },
+            };
+            let place = loc_record_reading(row_place, reading, has_reading)
+            cities[i] = LocationCity { city: row_city.clone(), place: place }
+            return
+        }
+        if loc_cmp_less(city, row_city.clone()) {
+            let place = loc_record_reading(LocationPlace { edges: 0, best: .None, measured: false }, reading, has_reading)
+            cities.insert(i, LocationCity { city: city.clone(), place: place }) ?? ()
+            return
+        }
+        i += 1
+    }
+    let place = loc_record_reading(LocationPlace { edges: 0, best: .None, measured: false }, reading, has_reading)
+    cities.push(LocationCity { city: city.clone(), place: place })
+}
+
+fn loc_update_country(
+    mut countries: Vec<LocationCountry>,
+    country: str,
+    city: str,
+    reading: Option<u64>,
+    has_reading: bool,
+) {
+    let n = countries.len()
+    let i: u64 = 0
+    while i < n {
+        let row_opt = countries.get_view(i)
+        let row_country = match row_opt {
+            .Some(row) => row.country.clone(),
+            .None => "".clone(),
+        };
+        if row_country == country {
+            let cities = match countries.get_view(i) {
+                .Some(row) => row.cities.clone(),
+                .None => Vec.new(),
+            };
+            loc_update_city(mut cities, city, reading, has_reading)
+            countries[i] = LocationCountry { country: row_country.clone(), cities: cities }
+            return
+        }
+        if loc_cmp_less(country, row_country.clone()) {
+            let cities: Vec<LocationCity> = Vec.new()
+            loc_update_city(mut cities, city, reading, has_reading)
+            countries.insert(i, LocationCountry { country: country.clone(), cities: cities }) ?? ()
+            return
+        }
+        i += 1
+    }
+    let cities: Vec<LocationCity> = Vec.new()
+    loc_update_city(mut cities, city, reading, has_reading)
+    countries.push(LocationCountry { country: country.clone(), cities: cities })
+}
+
+fn parse_location_catalogue(text: str, wanted: str) -> LocationCatalogue {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let saved = std.text.with_capacity(n + 1)
+    let countries: Vec<LocationCountry> = Vec.new()
+    let total: u64 = 0
+    let measured = false
+    let start: u64 = 0
+    while start < n {
+        let nl = std.bytes.find_byte(bytes, start, n, '\n')
+        let has_nl = nl < n
+        let end = if has_nl { nl } else { n }
+        if has_nl && end > start && bytes[end - 1] == '\r' {
+            end -= 1
+        }
+        let line = std.text.from_utf8_slice(bytes[start..end]) ?? std.text.from_utf8_lossy(bytes[start..end])
+        let parsed_opt = parse_location_line(line.clone())
+        match parsed_opt {
+            .None => {
+                saved.push(line.clone())
+                saved.push("\n")
+            },
+            .Some(parsed) => {
+                saved.push(parsed.normalized.clone())
+                saved.push("\n")
+                let country = loc_upper(parsed.country.clone())
+                if country.len() > 0 && (wanted.len() == 0 || country == wanted) {
+                    let city = loc_upper(parsed.city.clone())
+                    total += 1
+                    if parsed.has_ms {
+                        measured = true
+                    }
+                    loc_update_country(mut countries, country, city, parsed.ms, parsed.has_ms)
+                }
+            },
+        }
+        if !has_nl {
+            break
+        }
+        start = nl + 1
+    }
+    LocationCatalogue { countries: countries, total: total, measured: measured, saved: saved }
+}
+
+fn loc_ascii_eq_i(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let x = ab[i]
+        let y = bb[i]
+        let lx = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+        if lx != ly {
+            return false
+        }
+    }
+    true
+}
+
+fn contains_ascii_ignore_case(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() == 0 || nb.len() > hb.len() {
+        return false
+    }
+    for start in 0..(hb.len() - nb.len() + 1) {
+        let same = true
+        for j in 0..nb.len() {
+            let x = hb[start + j]
+            let y = nb[j]
+            let lx = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+            let ly = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+            if lx != ly {
+                same = false
+                break
+            }
+        }
+        if same {
+            return true
+        }
+    }
+    false
+}
+
+fn location_catalogue_lists_city(saved: str, country: str, city: str) -> bool {
+    let bytes: [u8] = saved
+    let n = bytes.len()
+    let start: u64 = 0
+    while start < n {
+        let nl = std.bytes.find_byte(bytes, start, n, '\n')
+        let has_nl = nl < n
+        let end = if has_nl { nl } else { n }
+        if has_nl && end > start && bytes[end - 1] == '\r' {
+            end -= 1
+        }
+        let line = std.text.from_utf8_slice(bytes[start..end]) ?? std.text.from_utf8_lossy(bytes[start..end])
+        match parse_location_line(line) {
+            .Some(parsed) => {
+                if loc_ascii_eq_i(parsed.country, country) && loc_ascii_eq_i(parsed.city, city) {
+                    return true
+                }
+            },
+            .None => {},
+        }
+        if !has_nl {
+            break
+        }
+        start = nl + 1
+    }
+    false
+}
+
+fn loc_pad_left(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(width)
+    for _ in 0..(width - text.len()) {
+        out.push(" ")
+    }
+    out.push(text)
+    out
+}
+
+fn loc_pad_right(text: str, width: u64) -> str {
+    if text.len() >= width {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(width)
+    out.push(text)
+    for _ in 0..(width - text.len()) {
+        out.push(" ")
+    }
+    out
+}
+
+fn location_readable(reading: Option<u64>, ping: bool, measured: bool) -> str {
+    if !ping || !measured {
+        return "".clone()
+    }
+    match reading {
+        .Some(ms) => std.text.concat(loc_pad_left(decimal_text(ms), 9), " ms"),
+        .None => loc_pad_left("no answer".clone(), 12),
+    }
+}
+
+fn loc_country_measured(cities: Vec<LocationCity>) -> bool {
+    for row in cities {
+        if row.place.measured {
+            return true
+        }
+    }
+    false
+}
+
+fn loc_city_edges(cities: Vec<LocationCity>) -> u64 {
+    let sum: u64 = 0
+    for row in cities {
+        sum += row.place.edges
+    }
+    sum
+}
+
+fn loc_country_best(cities: Vec<LocationCity>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for row in cities {
+        if row.place.measured {
+            match row.place.best {
+                .Some(ms) => {
+                    best = match best {
+                        .Some(cur) => if ms < cur { .Some(ms) } else { .Some(cur) },
+                        .None => .Some(ms),
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    best
+}
+
+fn loc_clone_city(row: LocationCity) -> LocationCity {
+    let place = LocationPlace { edges: row.place.edges, best: row.place.best, measured: row.place.measured };
+    LocationCity { city: row.city.clone(), place: place }
+}
+
+fn loc_clone_country(row: LocationCountry) -> LocationCountry {
+    let cities: Vec<LocationCity> = Vec.with_capacity(row.cities.len())
+    for c in row.cities {
+        cities.push(loc_clone_city(c))
+    }
+    LocationCountry { country: row.country.clone(), cities: cities }
+}
+
+fn loc_city_rank(city_row: LocationCity, ping: bool) -> (u8, u64, str) {
+    if !ping {
+        let cat: u8 = if city_row.city.len() == 0 { 1u8 } else { 0u8 }
+        return (cat, 0u64, city_row.city.clone())
+    }
+    if city_row.place.measured {
+        match city_row.place.best {
+            .Some(ms) => return (1u8, ms, city_row.city.clone()),
+            .None => return (2u8, 0u64, city_row.city.clone()),
+        }
+    }
+    (3u8, 0u64, city_row.city.clone())
+}
+
+fn loc_city_row_less(a: LocationCity, b: LocationCity, ping: bool) -> bool {
+    let (ac, am, a_code) = loc_city_rank(a, ping)
+    let (bc, bm, b_code) = loc_city_rank(b, ping)
+    if ac != bc { return ac < bc }
+    if ac == 1u8 {
+        if am != bm { return am < bm }
+    }
+    loc_cmp_less(a_code, b_code)
+}
+
+fn loc_country_rank(row: LocationCountry, ping: bool) -> (u8, u64, str) {
+    if !ping {
+        let cat: u8 = if row.country == "REC" { 0u8 } else { 1u8 }
+        return (cat, 0u64, row.country.clone())
+    }
+    if row.country == "REC" {
+        return (0u8, 0u64, row.country.clone())
+    }
+    let measured = loc_country_measured(row.cities.clone())
+    if measured {
+        match loc_country_best(row.cities.clone()) {
+            .Some(ms) => return (1u8, ms, row.country.clone()),
+            .None => return (2u8, 0u64, row.country.clone()),
+        }
+    }
+    (3u8, 0u64, row.country.clone())
+}
+
+fn loc_country_row_less(a: LocationCountry, b: LocationCountry, ping: bool) -> bool {
+    let (ac, am, a_code) = loc_country_rank(a, ping)
+    let (bc, bm, b_code) = loc_country_rank(b, ping)
+    if ac != bc { return ac < bc }
+    if ac == 1u8 {
+        if am != bm { return am < bm }
+    }
+    loc_cmp_less(a_code, b_code)
+}
+
+fn loc_city_order(cities: Vec<LocationCity>, ping: bool) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(cities.len())
+    let used: Vec<u64> = Vec.with_capacity(cities.len())
+    let total = cities.len()
+    let _ = total;
+    let mut_i: u64 = 0
+    while mut_i < cities.len() {
+        used.push(0)
+        mut_i += 1
+    }
+    for _ in 0..cities.len() {
+        let mut_best: u64 = 0
+        let mut_found = false
+        let i: u64 = 0
+        while i < cities.len() {
+            if used[i] == 0u64 {
+                if !mut_found {
+                    mut_best = i
+                    mut_found = true
+                } else {
+                    let cand = match cities.get_view(i) { .Some(v) => v, .None => break }
+                    let best = match cities.get_view(mut_best) { .Some(v) => v, .None => break }
+                    if loc_city_row_less(loc_clone_city(cand), loc_clone_city(best), ping) {
+                        mut_best = i
+                    }
+                }
+            }
+            i += 1
+        }
+        if !mut_found { break }
+        used[mut_best] = 1u64
+        order.push(mut_best)
+    }
+    order
+}
+
+fn loc_country_order(countries: Vec<LocationCountry>, ping: bool) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(countries.len())
+    let used: Vec<u64> = Vec.with_capacity(countries.len())
+    let mut_i: u64 = 0
+    while mut_i < countries.len() {
+        used.push(0)
+        mut_i += 1
+    }
+    for _ in 0..countries.len() {
+        let mut_best: u64 = 0
+        let mut_found = false
+        let i: u64 = 0
+        while i < countries.len() {
+            if used[i] == 0u64 {
+                if !mut_found {
+                    mut_best = i
+                    mut_found = true
+                } else {
+                    let cand = match countries.get_view(i) { .Some(v) => v, .None => break }
+                    let best = match countries.get_view(mut_best) { .Some(v) => v, .None => break }
+                    if loc_country_row_less(loc_clone_country(cand), loc_clone_country(best), ping) {
+                        mut_best = i
+                    }
+                }
+            }
+            i += 1
+        }
+        if !mut_found { break }
+        used[mut_best] = 1u64
+        order.push(mut_best)
+    }
+    order
+}
+
+fn loc_append_country(
+    mut out: str,
+    row: LocationCountry,
+    current_country: str,
+    current_city: str,
+    ping: bool,
+    measured: bool,
+) {
+    let mark = if row.country == current_country { "*".clone() } else { " ".clone() }
+    let edges = loc_city_edges(row.cities.clone())
+    let country_measured = loc_country_measured(row.cities.clone())
+    let best = loc_country_best(row.cities.clone())
+    out.push(" ")
+    out.push(mark)
+    out.push(" ")
+    out.push(loc_pad_right(row.country.clone(), 4))
+    out.push(" ")
+    out.push(loc_pad_left(decimal_text(edges), 3))
+    out.push(" edges")
+    out.push(location_readable(best, ping, measured && country_measured))
+    out.push("\n")
+    let order = loc_city_order(row.cities.clone(), ping)
+    for idx in order {
+        let city_row = match row.cities.get_view(idx) {
+            .Some(v) => loc_clone_city(v),
+            .None => continue,
+        };
+        let star = if row.country == current_country && city_row.city == current_city {
+            "*".clone()
+        } else {
+            " ".clone()
+        };
+        let label = if city_row.city.len() == 0 { "any".clone() } else { city_row.city.clone() }
+        out.push("   ")
+        out.push(star)
+        out.push("   ")
+        out.push(loc_pad_right(label, 6))
+        out.push(" ")
+        out.push(loc_pad_left(decimal_text(city_row.place.edges), 3))
+        out.push(location_readable(city_row.place.best, ping, measured && city_row.place.measured))
+        out.push("\n")
+    }
+}
+
+fn render_location_listing(
+    cat: LocationCatalogue,
+    current_country: str,
+    current_city: str,
+    ping: bool,
+    locations_path: str,
+) -> str {
+    let out = std.text.with_capacity(4096)
+    let first = "exit locations from Mozilla's catalogue: "
+    out.push(first)
+    std.text.push_u64(mut out, cat.countries.len())
+    out.push(" countries, ")
+    std.text.push_u64(mut out, cat.total)
+    out.push(" edges\n")
+    out.push("country and city are the codes --country and --city take; * is what this machine remembers.\n")
+    if ping {
+        out.push("ms is one TCP handshake from this machine to the edge (1.5 s budget); 'no answer' is an edge that did not take it.\n")
+        if !cat.measured {
+            out.push("latency not measured: this listing came from the offline copy; run 'locations --ping' again when the catalogue answers.\n")
+        }
+    }
+    let order = loc_country_order(cat.countries.clone(), ping)
+    for idx in order {
+        let row = match cat.countries.get_view(idx) {
+            .Some(v) => loc_clone_country(v),
+            .None => continue,
+        };
+        loc_append_country(mut out, row, current_country.clone(), current_city.clone(), ping, cat.measured)
+    }
+    out.push("\n")
+    out.push("remember one:  foxy-blood location <CC> [CITY]\n")
+    out.push("the list is saved in ")
+    out.push(locations_path)
+    out.push("\n")
+    out
+}

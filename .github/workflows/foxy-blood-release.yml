@@ -1,0 +1,299 @@
+name: foxy-blood-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (foxy-blood-vX.Y.Z)"
+        required: true
+        type: string
+      macos:
+        description: "Build the macOS package too (false publishes Linux packages immediately)"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: foxy-blood-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.30
+
+jobs:
+  build:
+    name: build foxy-blood (${{ matrix.pkg }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            pkg: x86_64-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            pkg: aarch64-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          "$HOME/.blood/bin/blood" --version
+      - name: install QUIC libraries for Blood HTTP/3
+        run: |
+          eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install openssl@4 libngtcp2
+          BREW=$(brew --prefix)
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo rm -rf /usr/local/include/openssl /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/include/openssl" /usr/local/include/openssl
+          sudo cp -aL "$BREW/opt/libngtcp2/include/ngtcp2" /usr/local/include/ngtcp2
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libssl.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/openssl@4/lib/"libcrypto.so* /usr/local/lib/
+          sudo cp -aL "$BREW/opt/libngtcp2/lib/"libngtcp2*.so* /usr/local/lib/
+          sudo ldconfig
+      - name: check, test and lint
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check .
+          blood test .
+          blood lint .
+      - name: build and package
+        env:
+          TAG: ${{ inputs.tag }}
+          PKG: ${{ matrix.pkg }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^foxy-blood-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like foxy-blood-v1.2.3"
+            exit 1
+          fi
+          version="${TAG#foxy-blood-v}"
+          export PATH="$HOME/.blood/bin:$PATH"
+          (
+            cd blood/foxy
+            BLOOD_CPU=native blood build . --release --opt 3 --lto full -o foxy-blood-bin
+            ./foxy-blood-bin --version
+          )
+          stage="dist/foxy-blood-${version}-${PKG}"
+          mkdir -p "$stage"
+          install -m 0755 blood/foxy/foxy-blood-bin "$stage/foxy-blood"
+          install -m 0755 blood/foxy/foxy-blood.sh "$stage/foxy-blood.sh"
+          install -m 0644 blood/foxy/README.md "$stage/README.md"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/foxy-blood-${version}-${PKG}.tar.gz" "foxy-blood-${version}-${PKG}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "foxy-blood-${version}-${PKG}.tar.gz" > "foxy-blood-${version}-${PKG}.tar.gz.sha256"
+            else
+              shasum -a 256 "foxy-blood-${version}-${PKG}.tar.gz" > "foxy-blood-${version}-${PKG}.tar.gz.sha256"
+            fi
+          )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: foxy-blood-dist-${{ matrix.pkg }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    name: build foxy-blood (aarch64-apple-darwin)
+    if: ${{ inputs.macos }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          "$HOME/.blood/bin/blood" --version
+      - name: install QUIC libraries for Blood HTTP/3
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          brew install openssl@4 libngtcp2
+          brew link --force --overwrite openssl@4
+          brew link --force --overwrite libngtcp2
+      - name: check, test and lint
+        working-directory: blood/foxy
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood check .
+          blood test .
+          blood lint .
+      - name: build and package
+        env:
+          TAG: ${{ inputs.tag }}
+          PKG: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^foxy-blood-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like foxy-blood-v1.2.3"
+            exit 1
+          fi
+          version="${TAG#foxy-blood-v}"
+          export PATH="$HOME/.blood/bin:$PATH"
+          (
+            cd blood/foxy
+            BLOOD_CPU=native blood build . --release --opt 3 --lto full -o foxy-blood-bin
+            ./foxy-blood-bin --version
+          )
+          stage="dist/foxy-blood-${version}-${PKG}"
+          mkdir -p "$stage"
+          install -m 0755 blood/foxy/foxy-blood-bin "$stage/foxy-blood"
+          install -m 0755 blood/foxy/foxy-blood.sh "$stage/foxy-blood.sh"
+          install -m 0644 blood/foxy/README.md "$stage/README.md"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/foxy-blood-${version}-${PKG}.tar.gz" "foxy-blood-${version}-${PKG}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "foxy-blood-${version}-${PKG}.tar.gz" > "foxy-blood-${version}-${PKG}.tar.gz.sha256"
+            else
+              shasum -a 256 "foxy-blood-${version}-${PKG}.tar.gz" > "foxy-blood-${version}-${PKG}.tar.gz.sha256"
+            fi
+          )
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: foxy-blood-dist-aarch64-apple-darwin
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish ${{ inputs.tag }}
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: foxy-blood-dist-*
+          path: dist
+          merge-multiple: true
+      - name: create the release and attach the binaries
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^foxy-blood-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like foxy-blood-v1.2.3"
+            exit 1
+          fi
+          version="${TAG#foxy-blood-v}"
+          title="Foxy Blood v${version}"
+          notes_file="$RUNNER_TEMP/foxy-blood-release-notes.md"
+          cat > "$notes_file" <<'EOF'
+          ## Foxy Blood VERSION_PLACEHOLDER
+
+          Standalone Blood implementation of the Ferrox `foxy` lane and CLI. Every package is built from the same commit by `foxy-blood-release.yml`, gated by `blood check`, `blood test` and `blood lint`, and linked against Blood BLOODTOOLCHAIN for Linux and macOS.
+
+          ### Packages
+
+          | package | platform |
+          | --- | --- |
+          | `foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz` | Linux x86_64 |
+          | `foxy-blood-VERSION_PLACEHOLDER-aarch64-linux-gnu.tar.gz` | Linux aarch64 |
+          | `foxy-blood-VERSION_PLACEHOLDER-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon |
+
+          Each archive contains the `foxy-blood` binary, the `foxy-blood.sh` launcher and `README.md`. A matching `.sha256` file is attached for every archive. The macOS Apple Silicon archive is attached when a macOS runner is available; Linux packages publish without waiting for it.
+
+          ### Quickstart
+
+          ```sh
+          tar xzf foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz
+          cd foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu
+          ./foxy-blood.sh up --foxy --country AU
+          ./foxy-blood.sh status
+          ./foxy-blood.sh locations --country AU
+          ./foxy-blood.sh down
+          ```
+
+          Use the aarch64 Linux archive on arm64 Linux and the aarch64 macOS archive on Apple Silicon. HTTP/3 needs OpenSSL 3.5+ (`libcrypto`) and libngtcp2 1.16+; on macOS install `openssl@4` and `libngtcp2` with Homebrew, and on Linux install the matching system libraries.
+
+          ### Verify
+
+          ```sh
+          sha256sum -c foxy-blood-VERSION_PLACEHOLDER-x86_64-linux-gnu.tar.gz.sha256
+          ```
+
+          ### Provenance
+
+          - Blood toolchain: BLOODTOOLCHAIN
+          - Workflow commit: `COMMIT_PLACEHOLDER`
+          - Release tag: `foxy-blood-vVERSION_PLACEHOLDER` (existing tag, same version)
+
+          This is a pre-alpha, unaudited standalone implementation. See `blood/foxy/README.md` for the full CLI, build and proof-harness reference.
+          EOF
+          sed -i \
+            -e "s/BLOODTOOLCHAIN/${BLOOD_VERSION}/g" \
+            -e "s/VERSION_PLACEHOLDER/${version}/g" \
+            -e "s/COMMIT_PLACEHOLDER/${GITHUB_SHA}/g" \
+            "$notes_file"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$title" --notes-file "$notes_file" --prerelease
+          elif gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$title" --notes-file "$notes_file" --prerelease
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$title" --notes-file "$notes_file" --prerelease
+          fi
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.sha256)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no Blood release files were downloaded"
+            exit 1
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber
+
+  publish-macos:
+    name: publish macOS package ${{ inputs.tag }}
+    needs: [publish, build-macos]
+    if: ${{ inputs.macos && needs.build-macos.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: foxy-blood-dist-aarch64-apple-darwin
+          path: dist
+      - name: attach the macOS package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.sha256)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no macOS release files were downloaded"
+            exit 1
+          fi
+          gh release upload "$TAG" "${files[@]}" --clobber

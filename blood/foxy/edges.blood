@@ -1,0 +1,164 @@
+namespace foxy
+
+// `edges [--ping]`: the catalogue rows as JSONL, optionally with a TCP handshake
+// latency per edge measured by at most 16 parallel workers under a 1.5s budget.
+
+struct PingJob {
+    items: Vec<(u64, str, u16)>,
+    deadline_ns: u64,
+}
+
+fn ping_probe(host: str, port: u16, timeout_ms: u64) -> Option<u64>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.os.Libc } {
+    let started = std.sys.Clock.now()
+    let res: Result<std.os.Fd, FoxyError> = try {
+        Result.Ok(connect_tcp(host, port, timeout_ms)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match res {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            let now = std.sys.Clock.now()
+            if now < started {
+                return .Some(0u64)
+            }
+            .Some((now - started) / 1_000_000u64)
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn ping_worker(move job: PingJob) -> Vec<(u64, Option<u64>)>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.os.Libc } {
+    let PingJob { items, deadline_ns } = move job
+    let out: Vec<(u64, Option<u64>)> = Vec.with_capacity(items.len())
+    for item in move items {
+        let (idx, host, port) = item
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            out.push((idx, .None))
+            continue
+        }
+        let remaining = deadline_ns - now
+        let rem_ms = remaining / 1_000_000u64
+        let timeout_ms = if rem_ms > 1u64 { rem_ms } else { 1u64 }
+        let reading = ping_probe(host, port, timeout_ms)
+        out.push((idx, reading))
+    }
+    out
+}
+
+pub fn ping_edges(edges: Vec<Candidate>) -> Vec<Option<u64>>
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Threads, std.os.Libc } {
+    let n = edges.len()
+    let readings: Vec<Option<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        readings.push(.None)
+    }
+    if n == 0 {
+        return readings
+    }
+    let workers = if n < 16u64 { n } else { 16u64 }
+    let groups: Vec<Vec<(u64, str, u16)>> = Vec.with_capacity(workers)
+    for _ in 0..workers {
+        groups.push(Vec.new())
+    }
+    let idx: u64 = 0
+    for edge in edges {
+        let slot = idx % workers
+        let item = (idx, edge.host.clone(), edge.port)
+        groups[slot].push(item)
+        idx += 1
+    }
+    let deadline_ns = std.sys.Clock.now() + 1_500_000_000u64
+    let spawned: Vec<std.sys.Thread<Vec<(u64, Option<u64>)>>> = Vec.new()
+    for group in move groups {
+        let job = PingJob { items: group, deadline_ns }
+        let spawned_res = std.sys.Thread.spawn(
+            job,
+            std.sys.Thread.Options { name: .None, stack_bytes: .None },
+            |move j: PingJob| ping_worker(move j),
+        )
+        match spawned_res {
+            .Ok(h) => spawned.push_linear(h),
+            .Err(err) => {
+                for item in err.arg.items {
+                    let (idx2, _host, _port) = item
+                    readings[idx2] = .None
+                }
+            },
+        }
+    }
+    for handle in move spawned {
+        let res = std.sys.Thread.join(move handle)
+        for item in move res {
+            let (idx2, reading) = item
+            readings[idx2] = reading
+        }
+    }
+    readings
+}
+
+fn push_json_str(mut out: str, value: str) {
+    out.push("\"")
+    out.push(escape_json(value))
+    out.push("\"")
+}
+
+pub fn edge_json_line(move edge: Candidate, reading: Option<Option<u64>>) -> str {
+    let Candidate { host, port, city, country, dial: _ } = move edge
+    let out = std.text.with_capacity(128)
+    out.push("{\"host\":")
+    push_json_str(mut out, host)
+    out.push(",\"port\":")
+    std.text.push_u64(mut out, port.to_u64())
+    out.push(",\"city\":")
+    push_json_str(mut out, city)
+    out.push(",\"country\":")
+    push_json_str(mut out, country)
+    match reading {
+        .Some(ms_opt) => {
+            out.push(",\"ms\":")
+            match ms_opt {
+                .Some(ms) => std.text.push_u64(mut out, ms),
+                .None => out.push("null"),
+            }
+        },
+        .None => {},
+    }
+    out.push("}")
+    out
+}
+
+pub fn cmd_edges(cli: Cli) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net,
+        std.sys.Poll, std.sys.TlsRoots, std.sys.Threads, std.sys.Stdio, std.os.Libc, tls.Tls,
+        FoxyCrypto,
+    } fails { std.sys.IoError } {
+    let edges = load_edges()
+    let readings: Vec<Option<u64>> = if cli.ping {
+        ping_edges(edges.clone())
+    } else {
+        Vec.new()
+    }
+    let idx: u64 = 0
+    for edge in move edges {
+        let reading: Option<Option<u64>> = if cli.ping {
+            let r: Option<u64> = match readings.get_view(idx) {
+                .Some(.Some(ms)) => .Some(ms),
+                .Some(.None) => .None,
+                .None => .None,
+            };
+            .Some(r)
+        } else {
+            .None
+        };
+        let line = edge_json_line(move edge, reading)
+        std.sys.Stdio.write_out(line)?
+        std.sys.Stdio.write_out("\n")?
+        idx += 1
+    }
+    0
+}

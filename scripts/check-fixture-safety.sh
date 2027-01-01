@@ -43,6 +43,7 @@ DEFAULT_DNS = {
     "crates/ferrox-cli/src/main.rs",
     "dist/ferrox-cli.sh",
     "dist/USAGE.md",
+    "blood/foxy/cli.blood",
 }
 CLIENT_DNS = {
     "vpn-client/crates/ferrox-client/src/config.rs",
@@ -58,6 +59,7 @@ CLIENT_DNS = {
 }
 ROUTE_TESTS = {"vpn-client/android/app/src/test/java/dev/ferrox/client/vpn/RoutePlanTest.kt"}
 TRACE = {
+    "blood/foxy/cli.blood",
     "crates/ferrox-cli/src/probe.rs",
     "vpn-client/crates/ferrox-client/src/service.rs",
     "vpn-client/android/app/src/main/java/dev/ferrox/client/data/FerroxClient.kt",

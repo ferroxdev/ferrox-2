@@ -1,0 +1,1659 @@
+namespace foxy
+
+// System-proxy arming, snapshot/restore and stale-proxy reconciliation for the
+// macOS networksetup/scutil lane, ported from the reference shell CLI.
+
+pub fn proxy_suffix(instance: str) -> str {
+    if instance.len() > 0 {
+        std.text.concat("-", instance)
+    } else {
+        "".clone()
+    }
+}
+
+pub fn proxy_ports_path(instance: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = std.text.concat("system-proxy", std.text.concat(proxy_suffix(instance.clone()), ".ports"))
+    std.path.join(state_root(), name)
+}
+
+pub fn proxy_state_path(instance: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = std.text.concat("system-proxy", std.text.concat(proxy_suffix(instance.clone()), ".state"))
+    std.path.join(state_root(), name)
+}
+
+pub fn proxy_owner_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(state_root(), "system-proxy.owner")
+}
+
+pub fn lanes_file_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(state_root(), "lanes")
+}
+
+pub fn stop_file_path(instance: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = std.text.concat("lane", std.text.concat(proxy_suffix(instance.clone()), ".stop"))
+    std.path.join(state_root(), name)
+}
+
+pub fn stop_epoch_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(state_root(), "stop-epoch")
+}
+
+pub fn supervisor_marker_path(instance: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = std.text.concat("system-proxy", std.text.concat(proxy_suffix(instance.clone()), ".supervisor"))
+    std.path.join(state_root(), name)
+}
+
+pub fn supervisor_pidfile_path(instance: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let name = std.text.concat("system-proxy", std.text.concat(proxy_suffix(instance.clone()), ".supervisor.pid"))
+    std.path.join(state_root(), name)
+}
+
+pub fn lane_pidfile_path(instance: str) -> str needs { std.sys.Env } {
+    let name = std.text.concat("lane", std.text.concat(proxy_suffix(instance.clone()), ".pid"))
+    std.path.join(conf_root(), name)
+}
+
+pub fn lane_config_path(instance: str) -> str needs { std.sys.Env } {
+    let name = std.text.concat("lane", std.text.concat(proxy_suffix(instance.clone()), ".json"))
+    std.path.join(conf_root(), name)
+}
+
+pub fn lane_meta_path(instance: str) -> str needs { std.sys.Env } {
+    let name = std.text.concat("lane", std.text.concat(proxy_suffix(instance.clone()), ".meta"))
+    std.path.join(conf_root(), name)
+}
+
+fn pr_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<bool, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        _ => Result.Err(std.sys.IoError { kind: std.sys.IoKind.Other { code: 0 }, path: "".clone() }),
+    };
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+fn pr_read(path: str, cap: u64) -> Option<str> needs { std.sys.Fs } {
+    read_text_bounded(path, cap)
+}
+
+fn pr_write(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    write_private_file(path, text)
+}
+
+fn pr_remove(path: str) needs { std.sys.Fs } {
+    remove_file_best(path)
+}
+
+fn pr_join(parts: Vec<str>) -> str {
+    let out = "".clone()
+    for part in parts {
+        if out.len() == 0 {
+            out = part.clone()
+        } else {
+            out = std.text.concat(out, part.clone())
+        }
+    }
+    out
+}
+
+fn pr_decimal(value: u64) -> str {
+    let out = std.text.with_capacity(24)
+    std.text.push_u64(mut out, value)
+    out
+}
+
+fn pr_unescape_pct(value: str) -> str {
+    let out = std.text.replace(value, "%2C", ",")
+    std.text.replace(out, "%25", "%")
+}
+
+fn pr_escape_pct(value: str) -> str {
+    let a = std.text.replace(value, "%", "%25")
+    std.text.replace(a, ",", "%2C")
+}
+
+fn pr_snapshot_escape(value: str) -> str {
+    let a = std.text.replace(value, "%", "%25")
+    let b = std.text.replace(a, "\t", "%09")
+    std.text.replace(b, "\n", "%0A")
+}
+
+fn pr_snapshot_unescape(value: str) -> str {
+    let a = std.text.replace(value, "%09", "\t")
+    let b = std.text.replace(a, "%0A", "\n")
+    std.text.replace(b, "%25", "%")
+}
+
+fn pr_run(program: str, args: Vec<str>, env: Option<Vec<str>>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "".clone(),
+        env: env.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+        raw_win_args: .None,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try {
+        Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(o) => .Some(o),
+        .Err(_) => .None,
+    }
+}
+
+fn pr_out(text: str) needs { std.sys.Stdio } {
+    let _res: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Stdio.write_out(text)?)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+fn pr_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+fn pr_success(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    match pr_run(program, args, .None) {
+        .Some(out) => pr_ok(out),
+        .None => false,
+    }
+}
+
+fn pr_output(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    match pr_run(program, args, .None) {
+        .Some(out) => if pr_ok(out) { .Some(out.stdout.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn pr_which(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.text.contains(program.clone(), "/") {
+        return pr_exists(program)
+    }
+    let path_var = std.sys.Env.var("PATH") ?? "".clone()
+    for dir in path_var.split(":") {
+        if dir.len() == 0 {
+            continue
+        }
+        let candidate = std.path.join(dir.clone(), program.clone())
+        if pr_exists(candidate) {
+            return true
+        }
+    }
+    false
+}
+
+fn pr_uname_s() -> str needs { std.sys.Process } {
+    match pr_output("uname", {
+        let v: Vec<str> = Vec.new()
+        v.push("-s".clone())
+        v
+    }) {
+        .Some(v) => v.trim(),
+        .None => "".clone(),
+    }
+}
+
+fn pr_networksetup(args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    pr_run("networksetup", args, .None)
+}
+
+fn pr_ns_ok(args: Vec<str>) -> bool needs { std.sys.Process } {
+    match pr_networksetup(args) {
+        .Some(out) => pr_ok(out),
+        .None => false,
+    }
+}
+
+fn pr_ns_capture(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    match pr_networksetup(args) {
+        .Some(out) => if pr_ok(out) { .Some(out.stdout.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+fn pr_field(report: str, key: str) -> str {
+    let prefix = std.text.concat(key.clone(), ":")
+    for line in report.split("\n") {
+        if std.text.starts_with(line.clone(), prefix.clone()) {
+            let rest = slice_from(line.clone(), prefix.len())
+            return rest.trim()
+        }
+    }
+    "".clone()
+}
+
+fn pr_line_value(report: str, prefix: str) -> str {
+    for line in report.split("\n") {
+        if std.text.starts_with(line.clone(), prefix.clone()) {
+            return slice_from(line.clone(), prefix.len())
+        }
+    }
+    "".clone()
+}
+
+fn pr_has_line_value(report: str, prefix: str) -> bool {
+    for line in report.split("\n") {
+        if std.text.starts_with(line.clone(), prefix.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+fn pr_list_services() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = Vec.new()
+    let raw = match pr_ns_capture({
+        let a: Vec<str> = Vec.new()
+        a.push("-listallnetworkservices".clone())
+        a
+    }) {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let idx: u64 = 0
+    for line in raw.split("\n") {
+        if idx == 0 {
+            idx += 1
+            continue
+        }
+        idx += 1
+        let svc = line.trim()
+        if svc.len() == 0 {
+            continue
+        }
+        if std.text.contains(svc.clone(), "*") {
+            continue
+        }
+        out.push(svc)
+    }
+    out
+}
+
+fn pr_service_exists(svc: str) -> bool needs { std.sys.Process } {
+    let raw = match pr_ns_capture({
+        let a: Vec<str> = Vec.new()
+        a.push("-listallnetworkservices".clone())
+        a
+    }) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let idx: u64 = 0
+    for line in raw.split("\n") {
+        if idx == 0 {
+            idx += 1
+            continue
+        }
+        idx += 1
+        let mut_s = line.trim()
+        if std.text.starts_with(mut_s.clone(), "*") {
+            mut_s = slice_from(mut_s, 1).trim()
+        }
+        if mut_s == svc {
+            return true
+        }
+    }
+    false
+}
+
+fn pr_proxy_auto_line(svc: str) -> Option<str> needs { std.sys.Process } {
+    let a: Vec<str> = Vec.new()
+    a.push("-getproxyautodiscovery".clone())
+    a.push(svc.clone())
+    pr_ns_capture(a)
+}
+
+fn pr_proxy_pac_line(svc: str) -> Option<str> needs { std.sys.Process } {
+    let a: Vec<str> = Vec.new()
+    a.push("-getautoproxyurl".clone())
+    a.push(svc.clone())
+    pr_ns_capture(a)
+}
+
+fn pr_proxy_bypass_line(svc: str) -> Option<str> needs { std.sys.Process } {
+    let a: Vec<str> = Vec.new()
+    a.push("-getproxybypassdomains".clone())
+    a.push(svc.clone())
+    pr_ns_capture(a)
+}
+
+fn pr_bypass_join(raw: str) -> str {
+    let out: Vec<str> = Vec.new()
+    for line in raw.split("\n") {
+        if line.trim().len() == 0 {
+            continue
+        }
+        if std.text.contains(line.clone(), "There aren") && std.text.contains(line.clone(), "t any bypass domains") {
+            continue
+        }
+        out.push(pr_escape_pct(line.clone()))
+    }
+    let joined = "".clone()
+    let first = true
+    for item in out {
+        if first {
+            joined = item.clone()
+            first = false
+        } else {
+            joined = std.text.concat(joined, std.text.concat(",", item.clone()))
+        }
+    }
+    joined
+}
+
+fn pr_bypass_unescape_entry(value: str) -> str {
+    let a = std.text.replace(value, "%2C", ",")
+    std.text.replace(a, "%25", "%")
+}
+
+fn pr_snapshot_service(svc: str) -> Option<str> needs { std.sys.Process } {
+    let socks = match pr_ns_capture({
+        let a: Vec<str> = Vec.new(); a.push("-getsocksfirewallproxy".clone()); a.push(svc.clone()); a
+    }) { .Some(v) => v, .None => return .None };
+    let web = match pr_ns_capture({
+        let a: Vec<str> = Vec.new(); a.push("-getwebproxy".clone()); a.push(svc.clone()); a
+    }) { .Some(v) => v, .None => return .None };
+    let secure = match pr_ns_capture({
+        let a: Vec<str> = Vec.new(); a.push("-getsecurewebproxy".clone()); a.push(svc.clone()); a
+    }) { .Some(v) => v, .None => return .None };
+    let pac = match pr_proxy_pac_line(svc.clone()) { .Some(v) => v, .None => return .None };
+    let auto = match pr_proxy_auto_line(svc.clone()) { .Some(v) => v, .None => return .None };
+    let bypass_raw = match pr_proxy_bypass_line(svc.clone()) { .Some(v) => v, .None => return .None };
+    let s_on_raw = std.text.ascii_lower_str(pr_field(socks.clone(), "Enabled".clone()))
+    let s_on = if s_on_raw == "yes" { "on".clone() } else { "off".clone() }
+    let s_server = pr_field(socks.clone(), "Server".clone())
+    let s_port = pr_field(socks.clone(), "Port".clone())
+    let s_auth = if pr_field(socks.clone(), "Authenticated Proxy Enabled".clone()) == "1" { "on".clone() } else { "off".clone() }
+    let w_on_raw = std.text.ascii_lower_str(pr_field(web.clone(), "Enabled".clone()))
+    let w_on = if w_on_raw == "yes" { "on".clone() } else { "off".clone() }
+    let w_server = pr_field(web.clone(), "Server".clone())
+    let w_port = pr_field(web.clone(), "Port".clone())
+    let w_auth = if pr_field(web.clone(), "Authenticated Proxy Enabled".clone()) == "1" { "on".clone() } else { "off".clone() }
+    let x_on_raw = std.text.ascii_lower_str(pr_field(secure.clone(), "Enabled".clone()))
+    let x_on = if x_on_raw == "yes" { "on".clone() } else { "off".clone() }
+    let x_server = pr_field(secure.clone(), "Server".clone())
+    let x_port = pr_field(secure.clone(), "Port".clone())
+    let x_auth = if pr_field(secure.clone(), "Authenticated Proxy Enabled".clone()) == "1" { "on".clone() } else { "off".clone() }
+    let mut_url = pr_line_value(pac.clone(), "URL: ".clone())
+    if mut_url == "(null)" || mut_url == "(empty)" {
+        mut_url = "".clone()
+    }
+    let p_url = if mut_url.len() == 0 { "-".clone() } else { mut_url.clone() }
+    let p_enabled = std.text.ascii_lower_str(pr_line_value(pac.clone(), "Enabled: ".clone()))
+    let p_on = if p_enabled == "yes" || p_enabled == "on" { "on".clone() } else { "off".clone() }
+    let a_val = std.text.ascii_lower_str(pr_line_value(auto.clone(), "Auto Proxy Discovery: ".clone()))
+    let a_on = if a_val == "on" || a_val == "yes" { "on".clone() } else { "off".clone() }
+    let bypass_joined = pr_bypass_join(bypass_raw)
+    let bypass = if bypass_joined.len() == 0 { "-".clone() } else { bypass_joined.clone() }
+    let s_server = if s_server.len() == 0 { "-".clone() } else { s_server.clone() }
+    let s_port = if s_port.len() == 0 { "-".clone() } else { s_port.clone() }
+    let w_server = if w_server.len() == 0 { "-".clone() } else { w_server.clone() }
+    let w_port = if w_port.len() == 0 { "-".clone() } else { w_port.clone() }
+    let x_server = if x_server.len() == 0 { "-".clone() } else { x_server.clone() }
+    let x_port = if x_port.len() == 0 { "-".clone() } else { x_port.clone() }
+    let fields: Vec<str> = Vec.new()
+    fields.push("0".clone())
+    fields.push(pr_snapshot_escape(svc))
+    fields.push(s_on)
+    fields.push(pr_snapshot_escape(s_server))
+    fields.push(s_port)
+    fields.push(s_auth)
+    fields.push(w_on)
+    fields.push(pr_snapshot_escape(w_server))
+    fields.push(w_port)
+    fields.push(w_auth)
+    fields.push(x_on)
+    fields.push(pr_snapshot_escape(x_server))
+    fields.push(x_port)
+    fields.push(x_auth)
+    fields.push(p_on)
+    fields.push(pr_snapshot_escape(p_url))
+    fields.push(a_on)
+    fields.push(pr_snapshot_escape(bypass))
+    let line = "".clone()
+    for f in fields {
+        if line.len() == 0 {
+            line = f.clone()
+        } else {
+            line = std.text.concat(line, std.text.concat("\t", f.clone()))
+        }
+    }
+    .Some(line)
+}
+
+fn pr_proxy_snapshot_write(state_path: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    let out = "v1\n".clone()
+    for svc in pr_list_services() {
+        let line = match pr_snapshot_service(svc.clone()) {
+            .Some(v) => v,
+            .None => return false,
+        };
+        out = std.text.concat(out, std.text.concat(line, "\n"))
+    }
+    pr_write(state_path.clone(), out)
+}
+
+fn pr_proxy_mark_armed(state_path: str, svc: str) -> bool
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } {
+    let raw = lines_of_file(state_path.clone()) ?? return false
+    let escaped = pr_snapshot_escape(svc)
+    let out = "".clone()
+    let idx: u64 = 0
+    for line in raw {
+        let next_line = if idx == 0 {
+            line.clone()
+        } else if line.len() == 0 {
+            line.clone()
+        } else {
+            let parts = line.split("\t")
+            if parts.len() > 1 && parts[1] == escaped {
+                let joined = "1".clone()
+                let j: u64 = 1
+                while j < parts.len() {
+                    joined = std.text.concat(joined, std.text.concat("\t", parts[j].clone()))
+                    j += 1
+                }
+                joined
+            } else {
+                line.clone()
+            }
+        };
+        out = if out.len() == 0 { next_line.clone() } else { std.text.concat(out, std.text.concat("\n", next_line.clone())) }
+        idx += 1
+    }
+    let final_text = if out.len() > 0 { std.text.concat(out, "\n") } else { out.clone() }
+    pr_write(state_path, final_text)
+}
+
+fn lines_of_file(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let text = read_text_bounded(path, 1_048_576) ?? return .None
+    let out: Vec<str> = Vec.new()
+    let first = true
+    for line in text.split("\n") {
+        if !first || line.len() > 0 {
+            // split of a trailing newline yields a final empty entry; drop it below.
+        }
+        out.push(line.clone())
+        first = false
+    }
+    if out.len() > 0 {
+        let last_idx = out.len() - 1
+        if out[last_idx].len() == 0 {
+            let trimmed: Vec<str> = Vec.new()
+            let i: u64 = 0
+            while i < last_idx {
+                trimmed.push(out[i].clone())
+                i += 1
+            }
+            return .Some(trimmed)
+        }
+    }
+    .Some(out)
+}
+
+fn pr_readback_has(readback: str, key: str, value: str) -> bool {
+    for line in readback.split("\n") {
+        if !std.text.contains(line.clone(), ":") {
+            continue
+        }
+        let colon = std.text.find(line.clone(), ":") ?? 0
+        let left = slice_range(line.clone(), 0, colon).trim()
+        if left == key {
+            let right = slice_from(line.clone(), colon + 1).trim()
+            if right == value {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn pr_readback_endpoint(readback: str, key: str) -> str {
+    for line in readback.split("\n") {
+        if !std.text.contains(line.clone(), ":") {
+            continue
+        }
+        let colon = std.text.find(line.clone(), ":") ?? 0
+        let left = slice_range(line.clone(), 0, colon).trim()
+        if left == key {
+            return slice_from(line.clone(), colon + 1).trim()
+        }
+    }
+    "".clone()
+}
+
+fn pr_service_armed(svc: str, socks: Option<u16>, http: Option<u16>) -> bool needs { std.sys.Process } {
+    match socks {
+        .Some(port) => {
+            let report = match pr_ns_capture({
+                let a: Vec<str> = Vec.new(); a.push("-getsocksfirewallproxy".clone()); a.push(svc.clone()); a
+            }) { .Some(v) => v, .None => return false };
+            if std.text.ascii_lower_str(pr_field(report.clone(), "Enabled".clone())) != "yes" { return false }
+            if pr_field(report.clone(), "Server".clone()) != "127.0.0.1" { return false }
+            if pr_field(report.clone(), "Port".clone()) != pr_decimal(port.to_u64()) { return false }
+        },
+        .None => {},
+    }
+    match http {
+        .Some(port) => {
+            let report = match pr_ns_capture({
+                let a: Vec<str> = Vec.new(); a.push("-getwebproxy".clone()); a.push(svc.clone()); a
+            }) { .Some(v) => v, .None => return false };
+            if std.text.ascii_lower_str(pr_field(report.clone(), "Enabled".clone())) != "yes" { return false }
+            if pr_field(report.clone(), "Server".clone()) != "127.0.0.1" { return false }
+            if pr_field(report.clone(), "Port".clone()) != pr_decimal(port.to_u64()) { return false }
+            let report2 = match pr_ns_capture({
+                let a: Vec<str> = Vec.new(); a.push("-getsecurewebproxy".clone()); a.push(svc.clone()); a
+            }) { .Some(v) => v, .None => return false };
+            if std.text.ascii_lower_str(pr_field(report2.clone(), "Enabled".clone())) != "yes" { return false }
+            if pr_field(report2.clone(), "Server".clone()) != "127.0.0.1" { return false }
+            if pr_field(report2.clone(), "Port".clone()) != pr_decimal(port.to_u64()) { return false }
+        },
+        .None => {},
+    }
+    true
+}
+
+fn pr_ms(ms: u64) -> std.time.Duration {
+    std.time.Duration { ns: (ms.to_i64() * 1_000_000i64) }
+}
+
+pub fn pid_alive_proxy(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    let res: Result<(), std.os.Errno> = try {
+        Result.Ok(std.sys.Process.kill(pid, 0)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    let state: Option<str> = match pr_output("ps", {
+        let a: Vec<str> = Vec.new()
+        a.push("-p".clone())
+        a.push(pr_decimal(pid))
+        a.push("-o".clone())
+        a.push("stat=".clone())
+        a
+    }) {
+        .Some(v) => Option.Some(v.trim().clone()),
+        .None => Option.None,
+    };
+    match res {
+        .Ok(_) => match state {
+            .Some(s) => !std.text.contains(s, "Z"),
+            .None => true,
+        },
+        .Err(_) => match state {
+            .Some(s) => s.len() > 0 && !std.text.contains(s, "Z"),
+            .None => false,
+        },
+    }
+}
+
+fn pr_lane_running_at(pidfile: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let raw = read_text_bounded(pidfile, 64) ?? return false
+    let value = parse_decimal(raw.trim()) ?? 0
+    if value == 0 {
+        return false
+    }
+    pid_alive_proxy(value)
+}
+
+pub fn proxy_owner_pidfile() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = read_text_bounded(proxy_owner_path(), 4096) ?? return .None
+    let owner = raw.trim()
+    if owner.len() == 0 {
+        return .None
+    }
+    let is_dir: bool = try {
+        let st = std.sys.Fs.lstat(owner.clone())?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        _ => false,
+    };
+    if is_dir {
+        return .Some(std.path.join(owner.clone(), "lane.pid"))
+    }
+    .Some(owner.clone())
+}
+
+fn pr_env_endpoint(endpoint: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    keys.push("ALL_PROXY".clone()); keys.push("all_proxy".clone())
+    keys.push("HTTP_PROXY".clone()); keys.push("http_proxy".clone())
+    keys.push("HTTPS_PROXY".clone()); keys.push("https_proxy".clone())
+    keys.push("NO_PROXY".clone()); keys.push("no_proxy".clone())
+    for entry in std.sys.Env.vars() {
+        let skip = false
+        for key in keys.clone() {
+            if entry.0 == key {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        out.push(std.text.concat(entry.0, std.text.concat("=", entry.1.clone())))
+    }
+    for key in keys.clone() {
+        if key == "NO_PROXY" || key == "no_proxy" {
+            out.push(std.text.concat(key.clone(), "="))
+        } else {
+            out.push(std.text.concat(key.clone(), std.text.concat("=", endpoint.clone())))
+        }
+    }
+    out
+}
+
+fn pr_system_request(endpoint: str, url: str, timeout_s: u64) -> str needs { std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = Vec.new()
+    args.push("-q".clone())
+    args.push("-s".clone())
+    args.push("--max-time".clone())
+    args.push(pr_decimal(timeout_s))
+    args.push(url.clone())
+    let env = pr_env_endpoint(endpoint)
+    match pr_run("curl", args, .Some(env)) {
+        .Some(out) => out.stdout.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn pr_system_probe(readback: str, socks: Option<u16>, http: Option<u16>, veepn: bool) -> bool needs { std.sys.Process, std.sys.Env } {
+    let endpoint = match socks {
+        .Some(_) => std.text.concat("socks5h://", std.text.concat(pr_readback_endpoint(readback.clone(), "SOCKSProxy".clone()), std.text.concat(":", pr_readback_endpoint(readback.clone(), "SOCKSPort".clone())))),
+        .None => std.text.concat("http://", std.text.concat(pr_readback_endpoint(readback.clone(), "HTTPProxy".clone()), std.text.concat(":", pr_readback_endpoint(readback.clone(), "HTTPPort".clone())))),
+    }
+    let answer = pr_system_request(endpoint.clone(), "https://www.cloudflare.com/cdn-cgi/trace".clone(), 20)
+    for line in answer.split("\n") {
+        if std.text.starts_with(line.clone(), "ip=") || std.text.starts_with(line.clone(), "loc=") {
+            return true
+        }
+    }
+    if !veepn {
+        return false
+    }
+    let answer2 = pr_system_request(endpoint, "http://example.com/".clone(), 20)
+    std.text.contains(answer2, "Example Domain")
+}
+
+fn pr_set_state(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    pr_success(program.clone(), args)
+}
+
+fn pr_restore_one(svc: str, kind: str, on: str, server: str, port: str, auth: str) -> bool needs { std.sys.Process } {
+    let set_cmd = if kind == "socks" {
+        "-setsocksfirewallproxy".clone()
+    } else if kind == "web" {
+        "-setwebproxy".clone()
+    } else {
+        "-setsecurewebproxy".clone()
+    };
+    let state_cmd = if kind == "socks" {
+        "-setsocksfirewallproxystate".clone()
+    } else if kind == "web" {
+        "-setwebproxystate".clone()
+    } else {
+        "-setsecurewebproxystate".clone()
+    };
+    if server != "-" && port != "-" {
+        let a: Vec<str> = Vec.new()
+        a.push(set_cmd)
+        a.push(svc.clone())
+        a.push(server.clone())
+        a.push(port.clone())
+        if auth == "on" {
+            a.push("on".clone())
+        }
+        if !pr_ns_ok(a) {
+            return false
+        }
+    }
+    let s: Vec<str> = Vec.new()
+    s.push(state_cmd)
+    s.push(svc.clone())
+    s.push(on.clone())
+    pr_ns_ok(s)
+}
+
+fn pr_pac_restore(svc: str, url: str, on: str) -> bool needs { std.sys.Process } {
+    if url != "-" && url.len() > 0 {
+        let a: Vec<str> = Vec.new()
+        a.push("-setautoproxyurl".clone())
+        a.push(svc.clone())
+        a.push(url.clone())
+        if !pr_ns_ok(a) {
+            return false
+        }
+    }
+    let s: Vec<str> = Vec.new()
+    s.push("-setautoproxystate".clone())
+    s.push(svc.clone())
+    s.push(on.clone())
+    pr_ns_ok(s)
+}
+
+fn pr_restore_service(line: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let parts = line.split("\t")
+    if parts.len() < 18 {
+        return true
+    }
+    let armed = parts[0].clone()
+    if armed != "1" {
+        return true
+    }
+    let svc = pr_snapshot_unescape(parts[1].clone())
+    let s_on = parts[2].clone()
+    let s_server = pr_snapshot_unescape(parts[3].clone())
+    let s_port = parts[4].clone()
+    let s_auth = parts[5].clone()
+    let w_on = parts[6].clone()
+    let w_server = pr_snapshot_unescape(parts[7].clone())
+    let w_port = parts[8].clone()
+    let w_auth = parts[9].clone()
+    let x_on = parts[10].clone()
+    let x_server = pr_snapshot_unescape(parts[11].clone())
+    let x_port = parts[12].clone()
+    let x_auth = parts[13].clone()
+    let p_on = parts[14].clone()
+    let p_url = pr_snapshot_unescape(parts[15].clone())
+    let a_on = parts[16].clone()
+    let bypass = pr_snapshot_unescape(parts[17].clone())
+    if !pr_service_exists(svc.clone()) {
+        return true
+    }
+    let rc = true
+    if !pr_restore_one(svc.clone(), "socks".clone(), s_on, s_server, s_port, s_auth) {
+        std.sys.Stdio.eprintln("system proxy: could not restore SOCKS on '$svc'.")
+        rc = false
+    }
+    if !pr_restore_one(svc.clone(), "web".clone(), w_on, w_server, w_port, w_auth) {
+        std.sys.Stdio.eprintln("system proxy: could not restore Web on '$svc'.")
+        rc = false
+    }
+    if !pr_restore_one(svc.clone(), "secure".clone(), x_on, x_server, x_port, x_auth) {
+        std.sys.Stdio.eprintln("system proxy: could not restore Secure Web on '$svc'.")
+        rc = false
+    }
+    if bypass == "-" {
+        let a: Vec<str> = Vec.new()
+        a.push("-setproxybypassdomains".clone())
+        a.push(svc.clone())
+        a.push("Empty".clone())
+        if !pr_ns_ok(a) {
+            std.sys.Stdio.eprintln("system proxy: could not clear the bypass list on '$svc'.")
+            rc = false
+        }
+    } else if bypass.len() > 0 {
+        let a: Vec<str> = Vec.new()
+        a.push("-setproxybypassdomains".clone())
+        a.push(svc.clone())
+        for entry in bypass.split(",") {
+            a.push(pr_bypass_unescape_entry(entry.clone()))
+        }
+        if !pr_ns_ok(a) {
+            std.sys.Stdio.eprintln("system proxy: could not restore the bypass list on '$svc'.")
+            rc = false
+        }
+    }
+    if !pr_pac_restore(svc.clone(), p_url, p_on) {
+        std.sys.Stdio.eprintln("system proxy: could not restore the PAC state on '$svc'.")
+        rc = false
+    }
+    let s: Vec<str> = Vec.new()
+    s.push("-setproxyautodiscovery".clone())
+    s.push(svc.clone())
+    s.push(a_on)
+    if !pr_ns_ok(s) {
+        std.sys.Stdio.eprintln("system proxy: could not restore auto discovery on '$svc'.")
+        rc = false
+    }
+    rc
+}
+
+fn pr_restore_snapshot(state_path: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    if !pr_exists(state_path.clone()) {
+        return 2
+    }
+    let raw = read_text_bounded(state_path, 1_048_576) ?? return 1
+    let armed = false
+    let failed = false
+    for line in raw.split("\n") {
+        if line.len() == 0 || line == "v1" {
+            continue
+        }
+        if std.text.starts_with(line.clone(), "1\t") {
+            armed = true
+        }
+        if !pr_restore_service(line.clone()) {
+            failed = true
+        }
+    }
+    if failed {
+        return 1
+    }
+    if armed {
+        return 0
+    }
+    2
+}
+
+fn pr_head_is_v1(path: str) -> bool needs { std.sys.Fs } {
+    let raw = read_text_bounded(path, 65536) ?? return false
+    let b: [u8] = raw
+    if b.len() < 2 {
+        return false
+    }
+    if b[0] != 'v' || b[1] != '1' {
+        return false
+    }
+    if b.len() == 2 {
+        return true
+    }
+    let third = b[2]
+    third == '\n' || third == '\r'
+}
+
+fn pr_config_ports(cfg_path: str) -> Vec<u16> needs { std.sys.Fs } {
+    let out: Vec<u16> = Vec.new()
+    let got: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(cfg_path)?) } catch { e => Result.Err(e) };
+    let raw = match got { .Ok(v) => v, .Err(_) => return out };
+    let bytes = std.bytes.Bytes.from_vec(move raw)
+    let b = std.bytes.Bytes.view_of(bytes)
+    let root = std.json.Cursor.new(b)
+    let kind: Option<std.json.Kind> = try { .Some(root.kind()?) } catch { _ => .None };
+    match kind {
+        .Some(.Object) => {},
+        _ => return out,
+    }
+    let inbounds: Option<std.json.Cursor> = try { root.opt_field("inbounds")? } catch { _ => .None };
+    let ib = match inbounds { .Some(v) => v, .None => return out };
+    let ikind: Option<std.json.Kind> = try { .Some(ib.kind()?) } catch { _ => .None };
+    match ikind {
+        .Some(.Array) => {},
+        _ => return out,
+    }
+    let cur = ib
+    loop {
+        let next: Option<std.json.Cursor> = try { cur.next_elem()? } catch { _ => .None };
+        let item = match next { .Some(v) => v, .None => break };
+        let okind: Option<std.json.Kind> = try { .Some(item.kind()?) } catch { _ => .None };
+        match okind {
+            .Some(.Object) => {},
+            _ => continue,
+        }
+        let proto_node: Option<std.json.Cursor> = try { item.opt_field("protocol")? } catch { _ => .None };
+        let proto = match proto_node {
+            .Some(p) => {
+                let pk: Option<std.json.Kind> = try { .Some(p.kind()?) } catch { _ => .None };
+                match pk {
+                    .Some(.Str) => {
+                        let v: Option<str> = try { .Some(p.as_str()?) } catch { _ => .None };
+                        match v { .Some(x) => x.clone(), .None => "".clone() }
+                    },
+                    _ => "".clone(),
+                }
+            },
+            .None => "".clone(),
+        };
+        if proto != "socks" && proto != "http" && proto != "mixed" {
+            continue
+        }
+        let port_node: Option<std.json.Cursor> = try { item.opt_field("port")? } catch { _ => .None };
+        let pn = match port_node { .Some(v) => v, .None => continue };
+        let pkind: Option<std.json.Kind> = try { .Some(pn.kind()?) } catch { _ => .None };
+        let value: Option<i64> = match pkind {
+            .Some(.Bool) => .None,
+            .Some(.Number) => {
+                let rawv: Option<[u8]> = try { .Some(pn.raw()?) } catch { _ => .None };
+                match rawv {
+                    .Some(rv) => {
+                        let mut_int = rv.len() > 0
+                        for i in 0..rv.len() {
+                            let ch = rv[i]
+                            if ch == '.' || ch == 'e' || ch == 'E' { mut_int = false }
+                        }
+                        if mut_int {
+                            let iv: Option<i64> = try { .Some(pn.as_i64()?) } catch { _ => .None };
+                            iv
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            },
+            _ => .None,
+        };
+        match value {
+            .Some(v) => {
+                if v > 0 && v < 65536 {
+                    out.push(v.to_u16())
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn pr_owned_ports(instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ports = " ".clone()
+    let marker = proxy_ports_path(instance.clone())
+    match read_text_bounded(marker, 256) {
+        .Some(raw) => {
+            let fields = raw.trim().split(" ")
+            let idx: u64 = 0
+            for field in fields {
+                if idx < 2 && field.len() > 0 && field != "-" {
+                    ports = std.text.concat(ports, std.text.concat(field.clone(), " "))
+                }
+                idx += 1
+            }
+        },
+        .None => {},
+    }
+    let from_lane = false
+    if pr_exists(cfg_path.clone()) {
+        for port in pr_config_ports(cfg_path.clone()) {
+            ports = std.text.concat(ports, std.text.concat(pr_decimal(port.to_u64()), " "))
+            from_lane = true
+        }
+    }
+    if !from_lane {
+        ports = std.text.concat(ports, std.text.concat(pr_decimal(socks.to_u64()), " "))
+        ports = std.text.concat(ports, std.text.concat(pr_decimal(http.to_u64()), " "))
+        ports = std.text.concat(ports, std.text.concat(pr_decimal(mixed.to_u64()), " "))
+    }
+    ports
+}
+
+fn pr_port_owned(ports: str, port: str) -> bool {
+    std.text.contains(ports.clone(), std.text.concat(" ", std.text.concat(port, " ")))
+}
+
+fn pr_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    gen_resolve_real(a) == gen_resolve_real(b)
+}
+
+fn pr_clear_endpoints(instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16, force: bool, lock_held: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let force_off = force
+    let owned = pr_owned_ports(instance.clone(), cfg_path.clone(), socks, http, mixed)
+    if !force_off {
+        match proxy_owner_pidfile() {
+            .Some(owner) => {
+                if pr_lane_running_at(owner.clone()) && !pr_same_file(owner.clone(), lane_pidfile_path(instance.clone())) {
+                    std.sys.Stdio.eprintln("system proxy: owned by the lane at $owner; leaving it armed.")
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    let ports_path = proxy_ports_path(instance.clone())
+    let state_path = proxy_state_path(instance.clone())
+    let owner_path = proxy_owner_path()
+    if !pr_which("networksetup".clone()) {
+        pr_remove(ports_path)
+        pr_remove(state_path)
+        pr_remove(owner_path)
+        return true
+    }
+    if pr_exists(state_path.clone()) && pr_read(state_path.clone(), 1) is .None {
+        std.sys.Stdio.eprintln("system proxy: $state_path is unreadable; probing the services.")
+    }
+    // Snapshot v1 restore
+    if pr_exists(state_path.clone()) {
+        if pr_head_is_v1(state_path.clone()) {
+            match pr_restore_snapshot(state_path.clone()) {
+                0u8 => {
+                    pr_out("system proxy cleared.\n")
+                    pr_remove(ports_path)
+                    pr_remove(state_path)
+                    pr_remove(owner_path)
+                    return true
+                },
+                2u8 => {
+                    pr_out("system proxy: no ferrox endpoint was armed.\n")
+                    pr_remove(ports_path)
+                    pr_remove(state_path)
+                    pr_remove(owner_path)
+                    return true
+                },
+                _ => {
+                    std.sys.Stdio.eprintln("system proxy: the restore failed; $state_path is kept for a retry.")
+                    return false
+                },
+            }
+        }
+    }
+    let failed = false
+    let restored = false
+    if pr_exists(state_path.clone()) {
+        let raw = read_text_bounded(state_path.clone(), 1_048_576) ?? "".clone()
+        for line in raw.split("\n") {
+            if line.len() == 0 || line == "v1" {
+                continue
+            }
+            let parts = line.split("\t")
+            if parts.len() < 5 {
+                continue
+            }
+            let svc = parts[0].clone()
+            if std.text.contains(svc.clone(), "*") {
+                continue
+            }
+            if !pr_service_exists(svc.clone()) {
+                continue
+            }
+            let pac_on = parts[1].clone()
+            let mut_url = parts[2].clone()
+            if mut_url == "-" {
+                mut_url = "".clone()
+            }
+            let auto_on = parts[3].clone()
+            let bypass = parts[4].clone()
+            let url_arg = if mut_url.len() == 0 { "-".clone() } else { mut_url.clone() }
+            if !pr_pac_restore(svc.clone(), url_arg, pac_on) {
+                std.sys.Stdio.eprintln("system proxy: could not restore the PAC state on '$svc'.")
+                failed = true
+            }
+            let auto_arg = if auto_on == "on" { "on".clone() } else { "off".clone() }
+            let a: Vec<str> = Vec.new()
+            a.push("-setproxyautodiscovery".clone())
+            a.push(svc.clone())
+            a.push(auto_arg)
+            if !pr_ns_ok(a) {
+                if auto_on == "on" {
+                    std.sys.Stdio.eprintln("system proxy: could not restore auto discovery on '$svc'.")
+                } else {
+                    std.sys.Stdio.eprintln("system proxy: could not clear auto discovery on '$svc'.")
+                }
+                failed = true
+            }
+            if bypass == "-" {
+                let b: Vec<str> = Vec.new()
+                b.push("-setproxybypassdomains".clone())
+                b.push(svc.clone())
+                b.push("Empty".clone())
+                if !pr_ns_ok(b) {
+                    std.sys.Stdio.eprintln("system proxy: could not clear the bypass list on '$svc'.")
+                    failed = true
+                }
+            } else if bypass.len() > 0 {
+                let b: Vec<str> = Vec.new()
+                b.push("-setproxybypassdomains".clone())
+                b.push(svc.clone())
+                for entry in bypass.split(",") {
+                    b.push(entry.clone())
+                }
+                if !pr_ns_ok(b) {
+                    std.sys.Stdio.eprintln("system proxy: could not restore the bypass list on '$svc'.")
+                    failed = true
+                }
+            }
+            restored = true
+        }
+    }
+    let cleared = false
+    for svc in pr_list_services() {
+        for kind in ["socks".clone(), "web".clone(), "secureweb".clone()] {
+            let get_cmd = if kind == "socks" {
+                "-getsocksfirewallproxy".clone()
+            } else if kind == "web" {
+                "-getwebproxy".clone()
+            } else {
+                "-getsecurewebproxy".clone()
+            };
+            let set_cmd = if kind == "socks" {
+                "-setsocksfirewallproxystate".clone()
+            } else if kind == "web" {
+                "-setwebproxystate".clone()
+            } else {
+                "-setsecurewebproxystate".clone()
+            };
+            let report = match pr_ns_capture({
+                let a: Vec<str> = Vec.new(); a.push(get_cmd); a.push(svc.clone()); a
+            }) {
+                .Some(v) => v,
+                .None => {
+                    std.sys.Stdio.eprintln("system proxy: could not read $kind on '$svc'.")
+                    failed = true
+                    continue
+                },
+            };
+            if std.text.ascii_lower_str(pr_field(report.clone(), "Enabled".clone())) != "yes" {
+                continue
+            }
+            let server = pr_field(report.clone(), "Server".clone())
+            let port = pr_field(report.clone(), "Port".clone())
+            let loopback = server == "localhost" || server == "::1" || std.text.starts_with(server.clone(), "127.")
+            if !loopback {
+                continue
+            }
+            if !pr_port_owned(owned.clone(), port) {
+                continue
+            }
+            let s: Vec<str> = Vec.new()
+            s.push(set_cmd)
+            s.push(svc.clone())
+            s.push("off".clone())
+            if pr_ns_ok(s) {
+                cleared = true
+            } else {
+                std.sys.Stdio.eprintln("system proxy: could not clear $kind on '$svc'.")
+                failed = true
+            }
+        }
+    }
+    if failed {
+        std.sys.Stdio.eprintln("system proxy: the clear failed; $ports_path is kept for a retry.")
+        return false
+    }
+    if cleared || restored {
+        pr_out("system proxy cleared.\n")
+    } else {
+        pr_out("system proxy: no ferrox endpoint was armed.\n")
+    }
+    pr_remove(ports_path)
+    pr_remove(state_path)
+    pr_remove(owner_path)
+    true
+}
+
+pub fn proxy_lock_guard() -> Option<std.sys.Fs.Lock> needs { std.sys.Env, std.sys.Fs } {
+    pr_lock_guard()
+}
+
+pub fn system_proxy_off_force_locked(instance: str, socks: u16, http: u16, mixed: u16) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    pr_clear_endpoints(instance.clone(), lane_config_path(instance), socks, http, mixed, true, true)
+}
+
+fn pr_lock_guard() -> Option<std.sys.Fs.Lock> needs { std.sys.Env, std.sys.Fs } {
+    let state = state_root()
+    let _made: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.make_dir_all(state.clone())?)
+    } catch {
+        _ => Result.Ok(()),
+    };
+    let path = std.path.join(state, "system-proxy.lock")
+    let got: Result<std.sys.Fs.Lock, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lock_path(path, std.sys.Fs.Lock.Kind.Exclusive)?)
+    } catch {
+        err => Result.Err(err),
+    };
+    match got {
+        .Ok(g) => .Some(g),
+        .Err(_) => .None,
+    }
+}
+
+pub fn system_proxy_off_cfg(instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16, force: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let lock = match pr_lock_guard() { .Some(g) => g, .None => return false };
+    let ok = pr_clear_endpoints(instance, cfg_path, socks, http, mixed, force, true)
+    std.sys.Fs.Lock.release(move lock)
+    ok
+}
+
+pub fn system_proxy_off(instance: str, socks: u16, http: u16, mixed: u16, force: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    system_proxy_off_cfg(instance.clone(), lane_config_path(instance), socks, http, mixed, force)
+}
+
+pub fn system_proxy_clear(instance: str, socks: u16, http: u16, mixed: u16, force: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    system_proxy_off_cfg(instance, lane_config_path(instance.clone()), socks, http, mixed, force)
+}
+
+fn pr_system_proxy_on_inner(cli_instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16, fronts_raw: str, pid_file: str, veepn: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if !pr_which("networksetup".clone()) {
+        std.sys.Stdio.eprintln("system proxy: no networksetup; nothing was armed.")
+        return false
+    }
+    if !pr_which("scutil".clone()) {
+        std.sys.Stdio.eprintln("system proxy: no scutil to read the proxy back; nothing was armed.")
+        return false
+    }
+    match proxy_owner_pidfile() {
+        .Some(owner) => {
+            if pr_lane_running_at(owner.clone()) && !pr_same_file(owner.clone(), pid_file.clone()) {
+                std.sys.Stdio.eprintln("system proxy: owned by the lane at $owner; nothing was armed.")
+                return false
+            }
+        },
+        .None => {},
+    }
+    let mk: Result<(), std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.make_dir_all(state_root())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = mk
+    let ws = 0u16
+    let wh = 0u16
+    let have_socks = false
+    let have_http = false
+    for front in fronts_raw.split(",") {
+        if front == "socks" {
+            if !have_socks { ws = socks; have_socks = true }
+        } else if front == "http" {
+            if !have_http { wh = http; have_http = true }
+        } else if front == "mixed" {
+            if !have_socks { ws = mixed; have_socks = true }
+            if !have_http { wh = mixed; have_http = true }
+        }
+    }
+    if !have_socks && !have_http {
+        std.sys.Stdio.eprintln("system proxy: --fronts names no socks, http or mixed front; nothing was armed.")
+        return false
+    }
+    let want_socks: Option<u16> = if have_socks { .Some(ws) } else { .None }
+    let want_http: Option<u16> = if have_http { .Some(wh) } else { .None }
+    let ports_path = proxy_ports_path(cli_instance.clone())
+    let state_path = proxy_state_path(cli_instance.clone())
+    let owner_path = proxy_owner_path()
+    if pr_exists(state_path.clone()) {
+        if !pr_head_is_v1(state_path.clone()) {
+            if !pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true) {
+                return false
+            }
+        }
+    }
+    if !pr_exists(state_path.clone()) {
+        if pr_exists(ports_path.clone()) {
+            if !pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true) {
+                return false
+            }
+        }
+        if !pr_proxy_snapshot_write(state_path.clone()) {
+            std.sys.Stdio.eprintln("system proxy: cannot read the current proxy settings; nothing was armed.")
+            pr_remove(state_path.clone())
+            return false
+        }
+    }
+    let any = false
+    for svc in pr_list_services() {
+        if !pr_proxy_mark_armed(state_path.clone(), svc.clone()) {
+            std.sys.Stdio.eprintln("system proxy: cannot record the arm for '$svc'; nothing was armed.")
+            let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+            return false
+        }
+        let a: Vec<str> = Vec.new()
+        a.push("-setproxyautodiscovery".clone()); a.push(svc.clone()); a.push("off".clone())
+        if !pr_ns_ok(a) {
+            std.sys.Stdio.eprintln("system proxy: cannot disable auto discovery on '$svc'; clearing.")
+            let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+            return false
+        }
+        let p: Vec<str> = Vec.new()
+        p.push("-setautoproxystate".clone()); p.push(svc.clone()); p.push("off".clone())
+        if !pr_ns_ok(p) {
+            std.sys.Stdio.eprintln("system proxy: cannot disable PAC on '$svc'; clearing.")
+            let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+            return false
+        }
+        let bypass_raw = match pr_proxy_bypass_line(svc.clone()) {
+            .Some(v) => v,
+            .None => {
+                std.sys.Stdio.eprintln("system proxy: cannot read the bypass list for '$svc'; nothing was armed.")
+                let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+                return false
+            },
+        };
+        let prior = pr_bypass_join(bypass_raw)
+        let entries: Vec<str> = Vec.new()
+        entries.push("localhost".clone())
+        entries.push("127.0.0.1".clone())
+        entries.push("::1".clone())
+        entries.push("*.local".clone())
+        entries.push("169.254.0.0/16".clone())
+        entries.push("10.0.0.0/8".clone())
+        entries.push("172.16.0.0/12".clone())
+        entries.push("192.168.0.0/16".clone())
+        if prior.len() > 0 {
+            for item in prior.split(",") {
+                let entry = pr_bypass_unescape_entry(item.clone())
+                if entry.len() == 0 {
+                    continue
+                }
+                let seen = false
+                for already in entries.clone() {
+                    if already == entry {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    entries.push(entry)
+                }
+            }
+        }
+        let b: Vec<str> = Vec.new()
+        b.push("-setproxybypassdomains".clone())
+        b.push(svc.clone())
+        for entry in entries {
+            b.push(entry.clone())
+        }
+        if !pr_ns_ok(b) {
+            std.sys.Stdio.eprintln("system proxy: cannot set the bypass list for '$svc'; nothing was armed.")
+            let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+            return false
+        }
+        match want_socks {
+            .Some(port) => {
+                let s: Vec<str> = Vec.new()
+                s.push("-setsocksfirewallproxy".clone()); s.push(svc.clone()); s.push("127.0.0.1".clone()); s.push(pr_decimal(port.to_u64()))
+                if !pr_ns_ok(s) {
+                    std.sys.Stdio.eprintln("system proxy: cannot set SOCKS on '$svc'; clearing.")
+                    let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+                    return false
+                }
+                let s2: Vec<str> = Vec.new()
+                s2.push("-setsocksfirewallproxystate".clone()); s2.push(svc.clone()); s2.push("on".clone())
+                if !pr_ns_ok(s2) {
+                    std.sys.Stdio.eprintln("system proxy: cannot enable SOCKS on '$svc'; clearing.")
+                    let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+                    return false
+                }
+            },
+            .None => {},
+        }
+        match want_http {
+            .Some(port) => {
+                let h: Vec<str> = Vec.new()
+                h.push("-setwebproxy".clone()); h.push(svc.clone()); h.push("127.0.0.1".clone()); h.push(pr_decimal(port.to_u64()))
+                if !pr_ns_ok(h) {
+                    std.sys.Stdio.eprintln("system proxy: cannot set Web on '$svc'; clearing.")
+                    let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+                    return false
+                }
+                let h2: Vec<str> = Vec.new()
+                h2.push("-setwebproxystate".clone()); h2.push(svc.clone()); h2.push("on".clone())
+                if !pr_ns_ok(h2) {
+                    std.sys.Stdio.eprintln("system proxy: cannot enable Web on '$svc'; clearing.")
+                    let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+                    return false
+                }
+                let h3: Vec<str> = Vec.new()
+                h3.push("-setsecurewebproxy".clone()); h3.push(svc.clone()); h3.push("127.0.0.1".clone()); h3.push(pr_decimal(port.to_u64()))
+                if !pr_ns_ok(h3) {
+                    std.sys.Stdio.eprintln("system proxy: cannot set Secure Web on '$svc'; clearing.")
+                    let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+                    return false
+                }
+                let h4: Vec<str> = Vec.new()
+                h4.push("-setsecurewebproxystate".clone()); h4.push(svc.clone()); h4.push("on".clone())
+                if !pr_ns_ok(h4) {
+                    std.sys.Stdio.eprintln("system proxy: cannot enable Secure Web on '$svc'; clearing.")
+                    let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+                    return false
+                }
+            },
+            .None => {},
+        }
+        if !pr_service_armed(svc.clone(), want_socks, want_http) {
+            std.sys.Stdio.eprintln("system proxy: read-back for '$svc' did not show the armed host and port; clearing.")
+            let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true)
+            return false
+        }
+        any = true
+    }
+    if !any {
+        let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true);
+        std.sys.Stdio.eprintln("no network service took the proxy")
+        return false
+    }
+    let socks_text = match want_socks { .Some(p) => pr_decimal(p.to_u64()), .None => "-".clone() }
+    let http_text = match want_http { .Some(p) => pr_decimal(p.to_u64()), .None => "-".clone() }
+    if !pr_write(ports_path.clone(), std.text.concat(socks_text.clone(), std.text.concat(" ", std.text.concat(http_text.clone(), "\n")))) {
+        return false
+    }
+    if !pr_write(owner_path.clone(), std.text.concat(gen_abspath(pid_file.clone()), "\n")) {
+        return false
+    }
+    let readback = match pr_output("scutil", {
+        let a: Vec<str> = Vec.new(); a.push("--proxy".clone()); a
+    }) { .Some(v) => v, .None => "".clone() };
+    let bad = "".clone()
+    if !pr_readback_has(readback.clone(), "ProxyAutoConfigEnable".clone(), "0".clone()) {
+        bad = "PAC".clone()
+    }
+    if !pr_readback_has(readback.clone(), "ProxyAutoDiscoveryEnable".clone(), "0".clone()) {
+        bad = std.text.concat(bad, " auto discovery".clone())
+    }
+    match want_socks {
+        .Some(port) => {
+            if !pr_readback_has(readback.clone(), "SOCKSEnable".clone(), "1".clone()) {
+                bad = std.text.concat(bad, " SOCKS".clone())
+            }
+            let ok_ep = pr_readback_endpoint(readback.clone(), "SOCKSProxy".clone()) == "127.0.0.1" && pr_readback_endpoint(readback.clone(), "SOCKSPort".clone()) == pr_decimal(port.to_u64())
+            if !ok_ep {
+                bad = std.text.concat(bad, " SOCKS endpoint".clone())
+            }
+        },
+        .None => {},
+    }
+    match want_http {
+        .Some(port) => {
+            if !pr_readback_has(readback.clone(), "HTTPEnable".clone(), "1".clone()) {
+                bad = std.text.concat(bad, " HTTP".clone())
+            }
+            if !pr_readback_has(readback.clone(), "HTTPSEnable".clone(), "1".clone()) {
+                bad = std.text.concat(bad, " HTTPS".clone())
+            }
+            let ok_ep = pr_readback_endpoint(readback.clone(), "HTTPProxy".clone()) == "127.0.0.1" && pr_readback_endpoint(readback.clone(), "HTTPPort".clone()) == pr_decimal(port.to_u64()) && pr_readback_endpoint(readback.clone(), "HTTPSProxy".clone()) == "127.0.0.1" && pr_readback_endpoint(readback.clone(), "HTTPSPort".clone()) == pr_decimal(port.to_u64())
+            if !ok_ep {
+                bad = std.text.concat(bad, " HTTP endpoint".clone())
+            }
+        },
+        .None => {},
+    }
+    if bad.len() > 0 {
+        std.sys.Stdio.eprintln("system proxy: the read-back did not show the armed state ($bad); clearing it.")
+        let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true);
+        return false
+    }
+    if !pr_system_probe(readback.clone(), want_socks, want_http, veepn) {
+        std.sys.Stdio.eprintln("system proxy: the armed proxy did not carry a trace; clearing it.")
+        let _ = pr_clear_endpoints(cli_instance.clone(), cfg_path.clone(), socks, http, mixed, false, true);
+        return false
+    }
+    match want_socks {
+        .Some(port) => pr_out("system proxy on: SOCKS 127.0.0.1:${port}\n"),
+        .None => {},
+    }
+    match want_http {
+        .Some(port) => pr_out("system proxy on: HTTP and HTTPS 127.0.0.1:${port}\n"),
+        .None => {},
+    }
+    pr_out("scope: apps that honour the system proxy. There is no utun device, so\n")
+    pr_out("apps that ignore it (and UDP) are not captured: ferrox-cli tun says why.\n")
+    true
+}
+
+pub fn system_proxy_on(instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16, fronts_raw: str, pid_file: str, veepn: bool) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let lock = match pr_lock_guard() { .Some(g) => g, .None => return false };
+    let ok = pr_system_proxy_on_inner(instance, cfg_path, socks, http, mixed, fronts_raw, pid_file, veepn)
+    std.sys.Fs.Lock.release(move lock)
+    ok
+}
+
+fn pr_preflight_inner(fronts_raw: str, socks: u16, http: u16, mixed: u16) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let platform = pr_uname_s()
+    if platform != "Darwin" {
+        std.sys.Stdio.eprintln("ferrox-cli: --vpn-proxy sets the macOS system proxy; on ${platform} nothing was started.")
+        std.sys.Stdio.eprintln("  use --vpn for a TUN device, or point the app at the fronts: ferrox-cli ports")
+        let mut_https = "".clone()
+        let mut_all = "".clone()
+        let listed = fronts_raw.split(",")
+        let has_http = false
+        let has_socks = false
+        for front in listed.clone() {
+            if front == "http" { has_http = true }
+            if front == "socks" { has_socks = true }
+        }
+        if has_http { mut_https = "http://127.0.0.1:${http}".clone() }
+        if has_socks { mut_all = "socks5h://127.0.0.1:${socks}".clone() }
+        for front in listed {
+            if front == "mixed" {
+                mut_https = "http://127.0.0.1:${mixed}".clone()
+                mut_all = "socks5h://127.0.0.1:${mixed}".clone()
+            }
+        }
+        let winlike = std.text.starts_with(platform.clone(), "MINGW")
+            || std.text.starts_with(platform.clone(), "MSYS")
+            || std.text.starts_with(platform.clone(), "CYGWIN")
+            || std.text.starts_with(platform.clone(), "Windows")
+        if winlike {
+            if mut_https.len() > 0 { std.sys.Stdio.eprintln("  set HTTPS_PROXY=$mut_https") }
+            if mut_all.len() > 0 { std.sys.Stdio.eprintln("  set ALL_PROXY=$mut_all") }
+        } else {
+            let mut_envs = "".clone()
+            if mut_https.len() > 0 { mut_envs = "HTTPS_PROXY=$mut_https".clone() }
+            if mut_all.len() > 0 {
+                if mut_envs.len() > 0 { mut_envs = std.text.concat(mut_envs, std.text.concat(" ", "ALL_PROXY=$mut_all")) }
+                else { mut_envs = "ALL_PROXY=$mut_all".clone() }
+            }
+            if mut_envs.len() > 0 { std.sys.Stdio.eprintln("  export $mut_envs") }
+        }
+        return false
+    }
+    if !pr_which("networksetup".clone()) {
+        std.sys.Stdio.eprintln("ferrox-cli: --vpn-proxy needs networksetup on PATH; nothing was started.")
+        return false
+    }
+    if !pr_which("scutil".clone()) {
+        std.sys.Stdio.eprintln("ferrox-cli: --vpn-proxy needs scutil on PATH to verify the proxy; nothing was started.")
+        return false
+    }
+    let services = pr_list_services()
+    if services.len() == 0 {
+        std.sys.Stdio.eprintln("ferrox-cli: --vpn-proxy found no network service to carry the proxy; nothing was started.")
+        return false
+    }
+    let svc = services[0].clone()
+    let auto = pr_proxy_auto_line(svc.clone()) ?? ""
+    let state_raw = std.text.ascii_lower_str(pr_line_value(auto.clone(), "Auto Proxy Discovery: ".clone()).trim())
+    let state = if state_raw == "on" || state_raw == "yes" {
+        "on".clone()
+    } else if state_raw == "off" || state_raw == "no" {
+        "off".clone()
+    } else {
+        "".clone()
+    };
+    if state.len() == 0 {
+        std.sys.Stdio.eprintln("ferrox-cli: --vpn-proxy cannot read the current auto discovery state; nothing was started.")
+        return false
+    }
+    let a: Vec<str> = Vec.new()
+    a.push("-setproxyautodiscovery".clone()); a.push(svc.clone()); a.push(state)
+    if !pr_ns_ok(a) {
+        std.sys.Stdio.eprintln("ferrox-cli: --vpn-proxy needs administrator permission to change the system proxy; nothing was started.")
+        std.sys.Stdio.eprintln("  run it with sudo, or point the app at the fronts: ferrox-cli ports")
+        return false
+    }
+    true
+}
+
+pub fn system_proxy_preflight(fronts_raw: str, socks: u16, http: u16, mixed: u16) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let platform = pr_uname_s()
+    if platform != "Darwin" {
+        return pr_preflight_inner(fronts_raw, socks, http, mixed)
+    }
+    let lock = match pr_lock_guard() { .Some(g) => g, .None => return false };
+    let ok = pr_preflight_inner(fronts_raw, socks, http, mixed)
+    std.sys.Fs.Lock.release(move lock)
+    ok
+}
+
+fn pr_stale_endpoints(instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !pr_which("networksetup".clone()) {
+        return .None
+    }
+    let owned = pr_owned_ports(instance.clone(), cfg_path.clone(), socks, http, mixed)
+    for svc in pr_list_services() {
+        for kind in ["socks".clone(), "web".clone(), "secureweb".clone()] {
+            let get_cmd = if kind == "socks" {
+                "-getsocksfirewallproxy".clone()
+            } else if kind == "web" {
+                "-getwebproxy".clone()
+            } else {
+                "-getsecurewebproxy".clone()
+            };
+            let report = match pr_ns_capture({
+                let a: Vec<str> = Vec.new(); a.push(get_cmd); a.push(svc.clone()); a
+            }) { .Some(v) => v, .None => continue };
+            if std.text.ascii_lower_str(pr_field(report.clone(), "Enabled".clone())) != "yes" {
+                continue
+            }
+            let server = pr_field(report.clone(), "Server".clone())
+            let port = pr_field(report.clone(), "Port".clone())
+            let loopback = server == "localhost" || server == "::1" || std.text.starts_with(server.clone(), "127.")
+            if !loopback {
+                continue
+            }
+            if !pr_port_owned(owned.clone(), port.clone()) {
+                continue
+            }
+            return .Some("$kind ${server}:${port}".clone())
+        }
+    }
+    .None
+}
+
+pub fn stale_proxy_endpoint(instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    pr_stale_endpoints(instance, cfg_path, socks, http, mixed)
+}
+
+pub fn lane_running(instance: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw = read_text_bounded(lane_pidfile_path(instance), 64) ?? return false
+    let value = parse_decimal(raw.trim()) ?? 0
+    if value == 0 {
+        return false
+    }
+    pid_alive_proxy(value)
+}
+
+pub fn reconcile_stale_proxy(instance: str, cfg_path: str, socks: u16, http: u16, mixed: u16) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if lane_running(instance.clone()) {
+        return true
+    }
+    match proxy_owner_pidfile() {
+        .Some(owner) => if pr_lane_running_at(owner) {
+            return true
+        },
+        .None => {},
+    }
+    let ports = proxy_ports_path(instance.clone())
+    let state = proxy_state_path(instance.clone())
+    let has_marker = pr_exists(ports.clone()) || pr_exists(state.clone())
+    if has_marker || pr_stale_endpoints(instance.clone(), cfg_path.clone(), socks, http, mixed) is .Some(_) {
+        pr_out("system proxy: no lane owns the armed endpoint; clearing it.\n")
+        let _ = system_proxy_off(instance, socks, http, mixed, false);
+    }
+    true
+}

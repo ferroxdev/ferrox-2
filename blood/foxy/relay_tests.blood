@@ -1,0 +1,235 @@
+namespace foxy
+
+fn rt_link(query: str) -> FoxyLink {
+    let text = std.text.concat("foxy://x?".clone(), query)
+    FoxyLink.parse(text) ?? FoxyLink { authority: "".clone(), params: Vec.new(), name: "".clone() }
+}
+
+fn rt_parse(settings: str, query: str) -> Relay needs { std.sys.Stdio } {
+    let link = rt_link(query)
+    let b = std.bytes.of_str(settings)
+    let cur = std.json.Cursor.new(b)
+    parse_relay(.Some(cur), link)
+}
+
+fn rt_parse_none(query: str) -> Relay needs { std.sys.Stdio } {
+    let none: Option<std.json.Cursor> = .None
+    parse_relay(none, rt_link(query))
+}
+
+fn rt_candidate(raw: str) -> Result<Endpoint, str> {
+    r_candidate(raw)
+}
+
+fn rt_candidate_ok(raw: str) -> Endpoint {
+    match r_candidate(raw) {
+        .Ok(ep) => ep,
+        .Err(_) => Endpoint { host: "".clone(), port: 0u16, base: "".clone() },
+    }
+}
+
+fn rt_path(relay: Relay, index: u64, target: str) -> str {
+    relay_request_path(relay.candidates[index].clone(), target)
+}
+
+test "relay defaults are the references own routes and codes" {
+    provide { std.sys.Host } {
+        let relay = rt_parse_none("relay=relay.example".clone())
+        assert relay.is_on()
+        assert relay.routes == ALL_ROUTES
+        assert relay.failover_codes.len() == 2
+        assert relay.failover_codes[0] == 406u16
+        assert relay.failover_codes[1] == 451u16
+        assert relay_route_matches(relay, "vpn.mozilla.org".clone(), "/api/v1/fpn/token".clone())
+    }
+}
+
+test "relay custom is https even without scheme" {
+    provide { std.sys.Host } {
+        let relay = rt_parse("{\"relayers\":{\"edge\":\"relay.example/worker\"}}".clone(), "".clone())
+        assert relay.is_on()
+        assert relay.candidates.len() == 1
+        assert relay.candidates[0].host == "relay.example"
+        assert relay.candidates[0].base == "/worker"
+        assert rt_path(relay, 0, "https://vpn.mozilla.org/api/v1/fpn/token".clone()) == "/worker?url=https%3A%2F%2Fvpn.mozilla.org%2Fapi%2Fv1%2Ffpn%2Ftoken"
+    }
+}
+
+test "relay direct names no hop and named provider picks its own" {
+    provide { std.sys.Host } {
+        let direct = rt_parse("{\"relayerProvider\":\"DIRECT\"}".clone(), "".clone())
+        assert !direct.is_on()
+        let named = rt_parse("{\"relayers\":{\"a\":\"a.example\",\"b\":\"b.example\"},\"relayerProvider\":\"B\"}".clone(), "".clone())
+        assert named.is_on()
+        assert named.candidates.len() == 1
+        assert named.candidates[0].host == "b.example"
+    }
+}
+
+test "relay automatic walks every relay once in configuration order" {
+    provide { std.sys.Host } {
+        let relay = rt_parse("{\"relayers\":{\"a\":\"a.example\",\"b\":\"b.example\",\"a-again\":\"a.example\",\"a-path\":\"a.example/other\"}}".clone(), "".clone())
+        assert relay.candidates.len() == 3
+        assert relay.candidates[0].host == "a.example"
+        assert relay.candidates[0].base == ""
+        assert relay.candidates[1].host == "b.example"
+        assert relay.candidates[1].base == ""
+        assert relay.candidates[2].host == "a.example"
+        assert relay.candidates[2].base == "/other"
+    }
+}
+
+test "relay candidate refuses plain http and fragment by name" {
+    provide { std.sys.Host } {
+        let http = rt_candidate("http://relay.example".clone())
+        assert http is .Err("only https:// relays carry the account credentials")
+        let httpx = rt_candidate("httpx://relay.example".clone())
+        assert httpx is .Err("only https:// relays carry the account credentials")
+        let fragment = rt_candidate("relay.example/#x".clone())
+        assert fragment is .Err("a URL cannot carry a fragment")
+        let query = rt_candidate("relay.example/worker?next=https://x".clone())
+        assert query is .Ok(_)
+    }
+}
+
+test "relay routes name only the hosts and paths the reference relays" {
+    provide { std.sys.Host } {
+        let relay = rt_parse_none("relay=relay.example".clone())
+        assert relay_route_matches(relay.clone(), "oauth.accounts.firefox.com".clone(), "/v1/account/login".clone())
+        assert relay_route_matches(relay.clone(), "firefox.settings.services.mozilla.com".clone(), "/v1/buckets/main/collections/vpn-serverlist/records".clone())
+        assert !relay_route_matches(relay.clone(), "www.cloudflare.com".clone(), "/cdn-cgi/trace".clone())
+        assert !relay_route_matches(relay.clone(), "accounts.firefox.com.evil.example".clone(), "/v1/session".clone())
+        assert !relay_route_matches(relay.clone(), "notvpn-serverlist.example".clone(), "/x".clone())
+        assert relay_route_matches(relay, "[2001:db8::1]:8443".clone(), "/api/v1/fpn/token".clone())
+        let route = rt_parse_none("relay=relay.example".clone())
+        assert !relay_route_matches(route, "vpn.mozilla.org".clone(), "/_fs-ch-1234".clone())
+    }
+}
+
+test "relay remote documents route key is read too" {
+    provide { std.sys.Host } {
+        let relay = rt_parse("{\"relay\":\"relay.example\",\"relayerRoutes\":[\"fxa\"]}".clone(), "".clone())
+        assert relay_route_matches(relay.clone(), "accounts.firefox.com".clone(), "/v1/session".clone())
+        assert !relay_route_matches(relay, "vpn.mozilla.org".clone(), "/api/v1/fpn/token".clone())
+    }
+}
+
+test "relay link names failover codes" {
+    provide { std.sys.Host } {
+        let relay = rt_parse_none("relay=relay.example&failoverCodes=406,418,999".clone())
+        assert relay.failover_codes.len() == 2
+        assert relay.failover_codes[0] == 406u16
+        assert relay.failover_codes[1] == 418u16
+        assert relay_failover(relay.clone(), 406u16)
+        assert relay_failover(relay.clone(), 418u16)
+        assert !relay_failover(relay, 999u16)
+    }
+}
+
+test "relay unknown only route list turns the relay off" {
+    provide { std.sys.Host } {
+        let relay = rt_parse("{\"relay\":\"relay.example\",\"relayerRoutes\":[\"mystery\"]}".clone(), "".clone())
+        assert !relay.is_on()
+    }
+}
+
+test "relay uppercase scheme is https and bare query stays query" {
+    provide { std.sys.Host } {
+        let upper = rt_candidate_ok("HTTPS://relay.example/worker".clone())
+        assert upper.host == "relay.example"
+        assert upper.port == 443u16
+        assert upper.base == "/worker"
+        let lower = rt_candidate("HTTP://relay.example".clone())
+        assert lower is .Err("only https:// relays carry the account credentials")
+        let query = rt_candidate_ok("relay.example?token=x".clone())
+        assert query.host == "relay.example"
+        assert query.base == "/?token=x"
+        assert relay_request_path(query, "https://vpn.mozilla.org/api/v1/fpn/token".clone()) == "/?token=x&url=https%3A%2F%2Fvpn.mozilla.org%2Fapi%2Fv1%2Ffpn%2Ftoken"
+    }
+}
+
+test "relay trailing slash kept in base" {
+    provide { std.sys.Host } {
+        let endpoint = rt_candidate_ok("relay.example/worker/".clone())
+        assert endpoint.base == "/worker/"
+        assert relay_request_path(endpoint, "https://x.example".clone()) == "/worker/?url=https%3A%2F%2Fx.example"
+    }
+}
+
+test "relay existing url parameter replaced by target" {
+    provide { std.sys.Host } {
+        let endpoint = rt_candidate_ok("relay.example/worker?url=https%3A%2F%2Fevil.example&token=x".clone())
+        assert relay_request_path(endpoint, "https://vpn.mozilla.org/api/v1/fpn/token".clone()) == "/worker?token=x&url=https%3A%2F%2Fvpn.mozilla.org%2Fapi%2Fv1%2Ffpn%2Ftoken"
+    }
+}
+
+test "relay authority parsing matches rust u16 and rsplit" {
+    provide { std.sys.Host } {
+        let padded = rt_candidate_ok("relay.example:+00443/worker".clone())
+        assert padded.host == "relay.example"
+        assert padded.port == 443u16
+        assert padded.base == "/worker"
+        assert rt_candidate("relay.example:0".clone()) is .Err("port 0 is not a relay")
+        assert rt_candidate("relay.example:65536".clone()) is .Err("the URL is not an origin")
+        assert rt_candidate("relay.example:65535".clone()) is .Ok(_)
+        let v6 = rt_candidate_ok("[2001:db8::1]:8443".clone())
+        assert v6.host == "2001:db8::1"
+        assert v6.port == 8443u16
+        let multi = rt_candidate_ok("a:b:443".clone())
+        assert multi.host == "a:b"
+        assert multi.port == 443u16
+        assert rt_candidate("".clone()) is .Err("the URL needs a host and no user information")
+        assert rt_candidate("relay.example/#".clone()) is .Err("a URL cannot carry a fragment")
+        assert rt_candidate("relay example".clone()) is .Err("a URL cannot carry whitespace")
+    }
+}
+
+test "relay route host strips last valid port and trailing dot" {
+    provide { std.sys.Host } {
+        let relay = rt_parse_none("relay=relay.example".clone())
+        assert relay_route_matches(relay.clone(), "firefox.settings.services.mozilla.com.:443".clone(), "/x".clone())
+        assert !relay_route_matches(relay.clone(), "example.invalid:bad".clone(), "/x".clone())
+        assert relay_route_matches(relay, "vpn-serverlist.example:443".clone(), "/x".clone())
+    }
+}
+
+test "relay failover codes default when link codes are all invalid" {
+    provide { std.sys.Host } {
+        let relay = rt_parse_none("relay=relay.example&failoverCodes=99,600,x".clone())
+        assert relay.failover_codes.len() == 2
+        assert relay.failover_codes[0] == 406u16
+        assert relay.failover_codes[1] == 451u16
+    }
+}
+
+test "relay settings failover codes override link and dedupe" {
+    provide { std.sys.Host } {
+        let relay = rt_parse("{\"relay\":\"relay.example\",\"failoverCodes\":[418,406,418,999]}".clone(), "failoverCodes=500".clone())
+        assert relay.failover_codes.len() == 2
+        assert relay.failover_codes[0] == 418u16
+        assert relay.failover_codes[1] == 406u16
+    }
+}
+
+test "relay named provider url fallback and custom provider" {
+    provide { std.sys.Host } {
+        let fallback = rt_parse("{\"relayerProvider\":\"relay.example\"}".clone(), "".clone())
+        assert fallback.is_on()
+        assert fallback.candidates[0].host == "relay.example"
+        let custom = rt_parse("{\"relayerProvider\":\"custom\",\"customRelayUrl\":\"custom.example/base\"}".clone(), "".clone())
+        assert custom.is_on()
+        assert custom.candidates[0].host == "custom.example"
+        assert custom.candidates[0].base == "/base"
+        let missing = rt_parse("{\"relayerProvider\":\"custom\"}".clone(), "".clone())
+        assert !missing.is_on()
+    }
+}
+
+test "relay automatic falls back to custom when relayers empty" {
+    provide { std.sys.Host } {
+        let relay = rt_parse("{\"customRelayUrl\":\"custom.example/worker\"}".clone(), "".clone())
+        assert relay.is_on()
+        assert relay.candidates[0].host == "custom.example"
+        assert relay.candidates[0].base == "/worker"
+    }
+}

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Run the Blood foxy CLI. The release binary sits beside this wrapper; rebuild it
+# when missing or when FOXY_BLOOD_REBUILD=1.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+bin="$here/foxy-blood-bin"
+if [ ! -x "$bin" ] || [ "${FOXY_BLOOD_REBUILD:-0}" = 1 ]; then
+  PATH="$HOME/.blood/bin:$PATH" BLOOD_CPU=native \
+    blood build "$here" --release --opt 3 --lto thin -o "$bin"
+fi
+exec "$bin" "$@"

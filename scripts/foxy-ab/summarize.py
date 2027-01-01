@@ -194,7 +194,7 @@ def main():
     parser.add_argument("--json", default="target/foxy-ab/summary.json")
     args = parser.parse_args()
 
-    rates = read_legs(args.legs, keep_drifted=args.mode == "shared")
+    rates = read_legs(args.legs, keep_drifted=True)
     resources = read_resources(args.resources)
     probes = read_probes(args.probes)
     sessions = read_sessions(args.sessions)
@@ -207,6 +207,15 @@ def main():
         | {key[0] for key in sessions}
     )
     directions = ["download", "upload"]
+    present = (
+        {key[1] for key in rates}
+        | {key[1] for key in resources}
+        | {key[1] for key in probes}
+        | {key[1] for key in sessions}
+    )
+    engines = ["ferrox", "arman"]
+    if "blood" in present:
+        engines.append("blood")
     summary = {
         "mode": args.mode,
         "owner": args.owner,
@@ -215,18 +224,32 @@ def main():
     }
 
     lines = []
-    lines.append("### Foxy lane A/B, ferrox vs arman (same pass, same edge and edge IP)")
+    has_blood = "blood" in engines
+    lines.append(
+        "### Foxy lane A/B, ferrox vs arman"
+        + (" vs blood" if has_blood else "")
+        + " (same pass, same edge and edge IP)"
+    )
     lines.append("")
-    lines.append("| carrier | direction | ferrox MiB/s | arman MiB/s | ferrox / arman | rounds |")
-    lines.append("| --- | --- | --- | --- | --- | --- |")
+    if has_blood:
+        lines.append(
+            "| carrier | direction | ferrox MiB/s | arman MiB/s | blood MiB/s | "
+            "ferrox / arman | blood / ferrox | blood / arman | rounds |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    else:
+        lines.append("| carrier | direction | ferrox MiB/s | arman MiB/s | ferrox / arman | rounds |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
     for carrier in carriers:
         cell = {}
         for direction in directions:
             ferrox = rates.get((carrier, "ferrox", direction), [])
             arman = rates.get((carrier, "arman", direction), [])
+            blood = rates.get((carrier, "blood", direction), [])
             f_med = statistics.median(ferrox) if ferrox else None
             a_med = statistics.median(arman) if arman else None
-            cell[direction] = {
+            b_med = statistics.median(blood) if blood else None
+            entry = {
                 "ferrox_mib_s": None if f_med is None else mib(f_med),
                 "arman_mib_s": None if a_med is None else mib(a_med),
                 "ferrox_over_arman": None
@@ -234,13 +257,36 @@ def main():
                 else ratio(f_med, a_med),
                 "rounds": [len(ferrox), len(arman)],
             }
-            lines.append(
-                f"| {carrier} | {direction} | "
-                f"{fmt(None if f_med is None else mib(f_med))} | "
-                f"{fmt(None if a_med is None else mib(a_med))} | "
-                f"{fmt(cell[direction]['ferrox_over_arman'], 3)} | "
-                f"{len(ferrox)}/{len(arman)} |"
-            )
+            if has_blood:
+                entry.update({
+                    "blood_mib_s": None if b_med is None else mib(b_med),
+                    "blood_over_ferrox": None
+                    if b_med is None or f_med is None
+                    else ratio(b_med, f_med),
+                    "blood_over_arman": None
+                    if b_med is None or a_med is None
+                    else ratio(b_med, a_med),
+                    "rounds": [len(ferrox), len(arman), len(blood)],
+                })
+                lines.append(
+                    f"| {carrier} | {direction} | "
+                    f"{fmt(None if f_med is None else mib(f_med))} | "
+                    f"{fmt(None if a_med is None else mib(a_med))} | "
+                    f"{fmt(None if b_med is None else mib(b_med))} | "
+                    f"{fmt(entry['ferrox_over_arman'], 3)} | "
+                    f"{fmt(entry['blood_over_ferrox'], 3)} | "
+                    f"{fmt(entry['blood_over_arman'], 3)} | "
+                    f"{len(ferrox)}/{len(arman)}/{len(blood)} |"
+                )
+            else:
+                lines.append(
+                    f"| {carrier} | {direction} | "
+                    f"{fmt(None if f_med is None else mib(f_med))} | "
+                    f"{fmt(None if a_med is None else mib(a_med))} | "
+                    f"{fmt(entry['ferrox_over_arman'], 3)} | "
+                    f"{len(ferrox)}/{len(arman)} |"
+                )
+            cell[direction] = entry
         summary["carriers"][carrier] = cell
 
     lines.append("")
@@ -249,7 +295,7 @@ def main():
     )
     lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for carrier in carriers:
-        for engine in ("ferrox", "arman"):
+        for engine in engines:
             row = resources.get((carrier, engine))
             if row is None:
                 continue
@@ -300,6 +346,14 @@ def main():
             "exit drifted mid-run is kept here: both relays ride the same owner, so they "
             "saw the same drift, and dropping it would leave a median of one session."
         )
+    else:
+        lines.append("")
+        lines.append(
+            "Direct mode: each engine dials the same edge IP but the provider may "
+            "allocate a per-session egress, so a drifted leg is kept and its same_ip "
+            "flag is recorded beside the resources; read ratios across differing "
+            "exits with that in mind."
+        )
 
     if sessions:
         lines.append("")
@@ -308,7 +362,7 @@ def main():
         )
         lines.append("| --- | --- | --- | --- | --- | --- |")
         for carrier in carriers:
-            for engine in ("ferrox", "arman"):
+            for engine in engines:
                 rows = sessions.get((carrier, engine))
                 if not rows:
                     continue
@@ -342,7 +396,7 @@ def main():
         )
         lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
         for carrier in carriers:
-            for engine in ("ferrox", "arman"):
+            for engine in engines:
                 rows = probes.get((carrier, engine))
                 if not rows:
                     continue
@@ -391,6 +445,22 @@ def main():
                 if f_jit is not None and a_jit:
                     cell["ferrox_jitter_over_arman"] = ratio(f_jit, a_jit)
                 cell["ferrox_loss_pp_minus_arman"] = f["loss_pct"] - a["loss_pct"]
+            b = res.get("blood")
+            if b:
+                for other_name, other in (("ferrox", f), ("arman", a)):
+                    if not other:
+                        continue
+                    o_med = other.get("median_ttfb_ms")
+                    b_med = b.get("median_ttfb_ms")
+                    if o_med and b_med:
+                        cell[f"blood_ttfb_over_{other_name}"] = ratio(b_med, o_med)
+                    o_jit = other.get("jitter_ms")
+                    b_jit = b.get("jitter_ms")
+                    if b_jit is not None and o_jit:
+                        cell[f"blood_jitter_over_{other_name}"] = ratio(b_jit, o_jit)
+                    cell[f"blood_loss_pp_minus_{other_name}"] = (
+                        b["loss_pct"] - other["loss_pct"]
+                    )
         lines.append("")
         lines.append(
             "TTFB is the time from the probe to the first response byte through the "
@@ -405,6 +475,7 @@ def main():
         res = cell.get("resources", {})
         ferrox = res.get("ferrox")
         arman = res.get("arman")
+        blood = res.get("blood")
         if ferrox and arman:
             f_per_mib = ferrox.get("cpu_ms_per_mib")
             a_per_mib = arman.get("cpu_ms_per_mib")
@@ -413,14 +484,39 @@ def main():
             cell["ferrox_rss_over_arman"] = ratio(
                 ferrox["peak_rss_kib"], arman["peak_rss_kib"]
             )
+        if blood:
+            b_per_mib = blood.get("cpu_ms_per_mib")
+            for name, row in (("ferrox", ferrox), ("arman", arman)):
+                if not row:
+                    continue
+                o_per_mib = row.get("cpu_ms_per_mib")
+                if b_per_mib and o_per_mib:
+                    cell[f"blood_cpu_per_mib_over_{name}"] = ratio(b_per_mib, o_per_mib)
+                    cell[f"{name}_cpu_per_mib_over_blood"] = ratio(o_per_mib, b_per_mib)
+                if blood["peak_rss_kib"] and row["peak_rss_kib"]:
+                    cell[f"blood_rss_over_{name}"] = ratio(
+                        blood["peak_rss_kib"], row["peak_rss_kib"]
+                    )
 
     lines.append("")
-    lines.append(
-        "A throughput ratio above 1.0 is ferrox faster on that cell; a CPU-per-MiB "
-        "ratio above 1.0 is ferrox cheaper per byte; an RSS ratio below 1.0 is "
-        "ferrox smaller. Nothing here gates a build: the byte counts gate, the "
-        "durations are read."
-    )
+    if has_blood:
+        lines.append(
+            "A throughput ratio above 1.0 is the numerator faster on that cell "
+            "(blood / ferrox and blood / arman above 1.0 mean blood carries more "
+            "MiB/s); `blood_cpu_per_mib_over_*` above 1.0 means blood spends more "
+            "CPU per byte, while `*_cpu_per_mib_over_blood` above 1.0 means blood "
+            "is cheaper per byte; `blood_rss_over_*` below 1.0 means blood uses "
+            "less peak RSS. `blood_ttfb_over_*` and `blood_jitter_over_*` below "
+            "1.0 are better for blood. Nothing here gates a build: the byte counts "
+            "gate, the durations are read."
+        )
+    else:
+        lines.append(
+            "A throughput ratio above 1.0 is ferrox faster on that cell; a CPU-per-MiB "
+            "ratio above 1.0 is ferrox cheaper per byte; an RSS ratio below 1.0 is "
+            "ferrox smaller. Nothing here gates a build: the byte counts gate, the "
+            "durations are read."
+        )
 
     text = "\n".join(lines) + "\n"
     with open(args.json, "w", encoding="utf-8") as handle:

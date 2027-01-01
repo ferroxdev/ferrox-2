@@ -1,0 +1,1824 @@
+namespace foxy
+
+shareable extern service FoxyCrypto {
+    fn hawk_payload_digest(body: [u8], mut out: [u8]) -> i32 = "foxy_hawk_payload_digest"
+    fn env_var(name: [u8], mut out: [u8]) -> i32 = "foxy_env_var"
+}
+
+pub const FXA_CLIENT_ID: str = "5882386c6d801776"
+pub const OAUTH_SCOPE: str = "profile https://identity.mozilla.com/apps/vpn"
+pub const PROTOCOL: str = "identity.mozilla.com/picl/v1/"
+pub const STRETCH_ROUNDS: u32 = 1000
+
+const SESSION_TOKEN_INFO: str = "identity.mozilla.com/picl/v1/sessionToken"
+const NO_SALT: [u8; 32] = [0u8; 32]
+
+/// The stretched password the login carries: PBKDF2 over the password salted with the account and protocol, then HKDF to a fixed width.
+pub fn auth_pw(email: str, password: str) -> str {
+    let salt_text = "${PROTOCOL}quickStretch:${email}"
+    let quick: [u8; 32] = [0u8; 32]
+    try {
+        std.crypto.pbkdf2_hmac_sha256_into(password, salt_text, STRETCH_ROUNDS, mut quick)?
+    } catch {
+        _ => {}
+    }
+    let prk = hkdf_extract(NO_SALT, quick)
+    let info = "identity.mozilla.com/picl/v1/authPW"
+    let out: [u8; 32] = [0; 32]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info, mut out)?
+    } catch {
+        _ => {}
+    }
+    hex_encode(out)
+}
+
+pub fn hawk_credentials_64(token: str) -> Option<(str, [u8; 32])> {
+    let bytes: [u8] = token
+    let len = bytes.len()
+    if len == 64 || len == 128 || len == 256 {
+        let raw: [u8; 128] = [0u8; 128]
+        let decoded = hex_decode_exact_into(token, mut raw)
+        if decoded is .Some(n) {
+            return hawk_credentials_from(raw[0..n])
+        }
+    }
+    if len / 2 > 256 {
+        let m = std.crypto.HmacSha256.new(NO_SALT)
+        let chunk: [u8; 64] = [0u8; 64]
+        let filled: u64 = 0
+        let count: u64 = 0
+        let pairs = len / 2
+        for i in 0..pairs {
+            let h = HEX_VAL[bytes[i * 2].to_u64()]
+            let l = HEX_VAL[bytes[i * 2 + 1].to_u64()]
+            if h == 255 || l == 255 {
+                continue
+            }
+            chunk[filled] = (h << 4) | l
+            filled += 1
+            count += 1
+            if filled == 64 {
+                m.update(chunk)
+                filled = 0
+            }
+        }
+        if filled != 0 {
+            m.update(chunk[0..filled])
+        }
+        if count < 32 {
+            return .None
+        }
+        let prk = m.finish()
+        return hawk_credentials_from_prk(prk)
+    }
+    let raw: [u8; 256] = [0u8; 256]
+    let n = hex_decode_skip_into(token, mut raw)
+    hawk_credentials_from(raw[0..n])
+}
+
+fn hawk_expand_64(prk: [u8; 32]) -> [u8; 64] {
+    let info: [u8] = SESSION_TOKEN_INFO
+    let out: [u8; 64] = [0; 64]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info, mut out)?
+    } catch {
+        _ => {}
+    }
+    out
+}
+
+fn hawk_credentials_from(raw: [u8]) -> Option<(str, [u8; 32])> {
+    if raw.len() < 32 {
+        return .None
+    }
+    let prk = hkdf_extract(NO_SALT, raw)
+    hawk_credentials_from_prk(prk)
+}
+
+fn hawk_credentials_from_prk(prk: [u8; 32]) -> Option<(str, [u8; 32])> {
+    let expanded = hawk_expand_64(prk)
+    let id = hex_encode(expanded[0..32])
+    let mac: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        mac[i] = expanded[32 + i]
+    }
+    .Some((id, mac))
+}
+
+pub fn hawk_credentials(token: str) -> Option<(str, [u8; 32])> {
+    hawk_credentials_64(token)
+}
+
+fn hawk_payload_hash_into(body: [u8], mut out: [u8; 44]) -> u64 needs { FoxyCrypto } {
+    if body.len() == 0 {
+        return 0
+    }
+    let digest: [u8; 32] = [0u8; 32]
+    if FoxyCrypto.hawk_payload_digest(body, mut digest) == 0 {
+        let h = std.crypto.Sha256.new()
+        h.update("hawk.1.payload\napplication/json\n")
+        h.update(body)
+        h.update("\n")
+        let fallback = h.finish()
+        return std.enc.base64_encode_into(fallback, .Standard, mut out)
+    }
+    std.enc.base64_encode_into(digest, .Standard, mut out)
+}
+
+pub fn hawk_payload_hash(body: [u8]) -> str needs { FoxyCrypto } {
+    let out: [u8; 44] = [0u8; 44]
+    let n = hawk_payload_hash_into(body, mut out)
+    if n == 0 {
+        return ""
+    }
+    std.enc.base64_str(out[0..n], .Standard)
+}
+
+@inline(always)
+@overflow(wrap)
+fn stack_put(mut dst: [u8], at: u64, src: [u8]) -> u64 {
+    let n = src.len()
+    if n > 0 {
+        let end = at + n
+        let _ = std.slice.copy_bytes(mut dst[at..end], src)
+    }
+    at + n
+}
+
+@inline(always)
+@overflow(wrap)
+fn stack_put_str(mut dst: [u8], at: u64, value: str) -> u64 {
+    let bytes: [u8] = value
+    stack_put(mut dst, at, bytes)
+}
+
+@inline(always)
+@overflow(wrap)
+fn stack_put_upper(mut dst: [u8], at: u64, value: str) -> u64 {
+    let bytes: [u8] = value
+    let has_lower = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'a' && b <= 'z' {
+            has_lower = true
+            break
+        }
+    }
+    if !has_lower {
+        return stack_put(mut dst, at, bytes)
+    }
+    let n = bytes.len()
+    for i in 0..n {
+        let b = bytes[i]
+        dst[at + i] = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+    }
+    at + n
+}
+
+@inline(always)
+@overflow(wrap)
+fn stack_put_lower(mut dst: [u8], at: u64, value: str) -> u64 {
+    let bytes: [u8] = value
+    let has_upper = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        return stack_put(mut dst, at, bytes)
+    }
+    let n = bytes.len()
+    for i in 0..n {
+        let b = bytes[i]
+        dst[at + i] = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+    }
+    at + n
+}
+
+@inline(always)
+fn bytes_push_upper(mut out: std.bytes.Bytes, value: str) -> () {
+    let bytes: [u8] = value
+    let has_lower = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'a' && b <= 'z' {
+            has_lower = true
+            break
+        }
+    }
+    if !has_lower {
+        out.push_str(value)
+        return
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+}
+
+@inline(always)
+fn bytes_push_lower(mut out: std.bytes.Bytes, value: str) -> () {
+    let bytes: [u8] = value
+    let has_upper = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        out.push_str(value)
+        return
+    }
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+}
+
+pub fn hawk_normalised(
+    method: str,
+    path: str,
+    host: str,
+    port: u16,
+    body: [u8],
+    timestamp: u64,
+    nonce: str,
+) -> str needs { FoxyCrypto } {
+    let hash: [u8; 44] = [0u8; 44]
+    let hash_len = hawk_payload_hash_into(body, mut hash)
+    let total = 14 + 20 + 1 + nonce.len() + 1 + method.len() + 1 + path.len() + 1 + host.len() + 1 + 5 + 1 + hash_len + 2
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("hawk.1.header\n")
+    out.push_u64(timestamp)
+    out.push_byte('\n')
+    out.push_str(nonce)
+    out.push_byte('\n')
+    bytes_push_upper(mut out, method)
+    out.push_byte('\n')
+    out.push_str(path)
+    out.push_byte('\n')
+    bytes_push_lower(mut out, host)
+    out.push_byte('\n')
+    out.push_u64(port.to_u64())
+    out.push_byte('\n')
+    if hash_len > 0 {
+        out.push_bytes(hash[0..hash_len])
+    }
+    out.push_str("\n\n")
+    out.into_str() ?? ""
+}
+fn hmac_update_upper(mut ctx: std.crypto.HmacSha256, value: str) {
+    let bytes: [u8] = value
+    let has_lower = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'a' && b <= 'z' {
+            has_lower = true
+            break
+        }
+    }
+    if !has_lower {
+        ctx.update(bytes)
+        return
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let at: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        buf[at] = if b >= 'a' && b <= 'z' { b - 32 } else { b }
+        at += 1
+        if at == 64 {
+            ctx.update(buf)
+            at = 0
+        }
+    }
+    if at > 0 {
+        ctx.update(buf[0..at])
+    }
+}
+
+fn hmac_update_lower(mut ctx: std.crypto.HmacSha256, value: str) {
+    let bytes: [u8] = value
+    let has_upper = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper {
+        ctx.update(bytes)
+        return
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let at: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        buf[at] = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        at += 1
+        if at == 64 {
+            ctx.update(buf)
+            at = 0
+        }
+    }
+    if at > 0 {
+        ctx.update(buf[0..at])
+    }
+}
+
+fn hmac_update_u64(mut ctx: std.crypto.HmacSha256, value: u64) {
+    let digits: [u8; 20] = [0u8; 20]
+    let at: u64 = 20
+    let v = value
+    loop {
+        at -= 1
+        digits[at] = '0' + (v % 10).to_u8()
+        v /= 10
+        if v == 0 {
+            break
+        }
+    }
+    ctx.update(digits[at..20])
+}
+
+pub fn signed_header(
+    method: str,
+    path: str,
+    host: str,
+    port: u16,
+    body: [u8],
+    timestamp: u64,
+    nonce: str,
+    token_id: str,
+    mac_key: [u8; 32],
+) -> str needs { FoxyCrypto } {
+    let hash: [u8; 44] = [0u8; 44]
+    let hash_len = hawk_payload_hash_into(body, mut hash)
+    let msg_total = 14 + 20 + 1 + nonce.len() + 1 + method.len() + 1 + path.len() + 1 + host.len() + 1 + 5 + 1 + hash_len + 2
+    let tag: [u8; 32] = [0u8; 32]
+    if msg_total <= 256 {
+        let msg: [u8; 256] = [0; 256]
+        let at: u64 = 0
+        at = stack_put_str(mut msg, at, "hawk.1.header\n")
+        at = std.text.write_decimal(mut msg, at, timestamp)
+        at = stack_put(mut msg, at, "\n")
+        at = stack_put_str(mut msg, at, nonce)
+        at = stack_put(mut msg, at, "\n")
+        at = stack_put_upper(mut msg, at, method)
+        at = stack_put(mut msg, at, "\n")
+        at = stack_put_str(mut msg, at, path)
+        at = stack_put(mut msg, at, "\n")
+        at = stack_put_lower(mut msg, at, host)
+        at = stack_put(mut msg, at, "\n")
+        at = std.text.write_decimal(mut msg, at, port.to_u64())
+        at = stack_put(mut msg, at, "\n")
+        if hash_len > 0 {
+            at = stack_put(mut msg, at, hash[0..hash_len])
+        }
+        at = stack_put(mut msg, at, "\n\n")
+        std.crypto.hmac_sha256_into(mac_key, msg[0..at], mut tag)
+    } else {
+        let ctx = std.crypto.HmacSha256.new(mac_key)
+        ctx.update("hawk.1.header\n")
+        hmac_update_u64(mut ctx, timestamp)
+        ctx.update("\n")
+        ctx.update(nonce)
+        ctx.update("\n")
+        hmac_update_upper(mut ctx, method)
+        ctx.update("\n")
+        ctx.update(path)
+        ctx.update("\n")
+        hmac_update_lower(mut ctx, host)
+        ctx.update("\n")
+        hmac_update_u64(mut ctx, port.to_u64())
+        ctx.update("\n")
+        if hash_len > 0 {
+            ctx.update(hash[0..hash_len])
+        }
+        ctx.update("\n\n")
+        tag = ctx.finish()
+    }
+    let mac: [u8; 44] = [0u8; 44]
+    let mac_len = std.enc.base64_encode_into(tag, .Standard, mut mac)
+    let total = 44 + token_id.len() + 20 + nonce.len() + mac_len + hash_len + 16
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("Hawk id=\"")
+    out.push_str(token_id)
+    out.push_str("\", ts=\"")
+    out.push_u64(timestamp)
+    out.push_str("\", nonce=\"")
+    out.push_str(nonce)
+    out.push_str("\", mac=\"")
+    out.push_bytes(mac[0..mac_len])
+    out.push_byte('"')
+    if hash_len > 0 {
+        out.push_str(", hash=\"")
+        out.push_bytes(hash[0..hash_len])
+        out.push_byte('"')
+    }
+    out.into_str() ?? ""
+}
+
+const ESC_W: [u8; 256] = [6, 6, 6, 6, 6, 6, 6, 6, 6, 2, 2, 6, 6, 2, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+const ESC_C: [u64; 256] = [0x000030303030755c, 0x000031303030755c, 0x000032303030755c, 0x000033303030755c, 0x000034303030755c, 0x000035303030755c, 0x000036303030755c, 0x000037303030755c, 0x000038303030755c, 0x000000000000745c, 0x0000000000006e5c, 0x000062303030755c, 0x000063303030755c, 0x000000000000725c, 0x000065303030755c, 0x000066303030755c, 0x000030313030755c, 0x000031313030755c, 0x000032313030755c, 0x000033313030755c, 0x000034313030755c, 0x000035313030755c, 0x000036313030755c, 0x000037313030755c, 0x000038313030755c, 0x000039313030755c, 0x000061313030755c, 0x000062313030755c, 0x000063313030755c, 0x000064313030755c, 0x000065313030755c, 0x000066313030755c, 0x0000000000000020, 0x0000000000000021, 0x000000000000225c, 0x0000000000000023, 0x0000000000000024, 0x0000000000000025, 0x0000000000000026, 0x0000000000000027, 0x0000000000000028, 0x0000000000000029, 0x000000000000002a, 0x000000000000002b, 0x000000000000002c, 0x000000000000002d, 0x000000000000002e, 0x000000000000002f, 0x0000000000000030, 0x0000000000000031, 0x0000000000000032, 0x0000000000000033, 0x0000000000000034, 0x0000000000000035, 0x0000000000000036, 0x0000000000000037, 0x0000000000000038, 0x0000000000000039, 0x000000000000003a, 0x000000000000003b, 0x000000000000003c, 0x000000000000003d, 0x000000000000003e, 0x000000000000003f, 0x0000000000000040, 0x0000000000000041, 0x0000000000000042, 0x0000000000000043, 0x0000000000000044, 0x0000000000000045, 0x0000000000000046, 0x0000000000000047, 0x0000000000000048, 0x0000000000000049, 0x000000000000004a, 0x000000000000004b, 0x000000000000004c, 0x000000000000004d, 0x000000000000004e, 0x000000000000004f, 0x0000000000000050, 0x0000000000000051, 0x0000000000000052, 0x0000000000000053, 0x0000000000000054, 0x0000000000000055, 0x0000000000000056, 0x0000000000000057, 0x0000000000000058, 0x0000000000000059, 0x000000000000005a, 0x000000000000005b, 0x0000000000005c5c, 0x000000000000005d, 0x000000000000005e, 0x000000000000005f, 0x0000000000000060, 0x0000000000000061, 0x0000000000000062, 0x0000000000000063, 0x0000000000000064, 0x0000000000000065, 0x0000000000000066, 0x0000000000000067, 0x0000000000000068, 0x0000000000000069, 0x000000000000006a, 0x000000000000006b, 0x000000000000006c, 0x000000000000006d, 0x000000000000006e, 0x000000000000006f, 0x0000000000000070, 0x0000000000000071, 0x0000000000000072, 0x0000000000000073, 0x0000000000000074, 0x0000000000000075, 0x0000000000000076, 0x0000000000000077, 0x0000000000000078, 0x0000000000000079, 0x000000000000007a, 0x000000000000007b, 0x000000000000007c, 0x000000000000007d, 0x000000000000007e, 0x000000000000007f, 0x0000000000000080, 0x0000000000000081, 0x0000000000000082, 0x0000000000000083, 0x0000000000000084, 0x0000000000000085, 0x0000000000000086, 0x0000000000000087, 0x0000000000000088, 0x0000000000000089, 0x000000000000008a, 0x000000000000008b, 0x000000000000008c, 0x000000000000008d, 0x000000000000008e, 0x000000000000008f, 0x0000000000000090, 0x0000000000000091, 0x0000000000000092, 0x0000000000000093, 0x0000000000000094, 0x0000000000000095, 0x0000000000000096, 0x0000000000000097, 0x0000000000000098, 0x0000000000000099, 0x000000000000009a, 0x000000000000009b, 0x000000000000009c, 0x000000000000009d, 0x000000000000009e, 0x000000000000009f, 0x00000000000000a0, 0x00000000000000a1, 0x00000000000000a2, 0x00000000000000a3, 0x00000000000000a4, 0x00000000000000a5, 0x00000000000000a6, 0x00000000000000a7, 0x00000000000000a8, 0x00000000000000a9, 0x00000000000000aa, 0x00000000000000ab, 0x00000000000000ac, 0x00000000000000ad, 0x00000000000000ae, 0x00000000000000af, 0x00000000000000b0, 0x00000000000000b1, 0x00000000000000b2, 0x00000000000000b3, 0x00000000000000b4, 0x00000000000000b5, 0x00000000000000b6, 0x00000000000000b7, 0x00000000000000b8, 0x00000000000000b9, 0x00000000000000ba, 0x00000000000000bb, 0x00000000000000bc, 0x00000000000000bd, 0x00000000000000be, 0x00000000000000bf, 0x00000000000000c0, 0x00000000000000c1, 0x00000000000000c2, 0x00000000000000c3, 0x00000000000000c4, 0x00000000000000c5, 0x00000000000000c6, 0x00000000000000c7, 0x00000000000000c8, 0x00000000000000c9, 0x00000000000000ca, 0x00000000000000cb, 0x00000000000000cc, 0x00000000000000cd, 0x00000000000000ce, 0x00000000000000cf, 0x00000000000000d0, 0x00000000000000d1, 0x00000000000000d2, 0x00000000000000d3, 0x00000000000000d4, 0x00000000000000d5, 0x00000000000000d6, 0x00000000000000d7, 0x00000000000000d8, 0x00000000000000d9, 0x00000000000000da, 0x00000000000000db, 0x00000000000000dc, 0x00000000000000dd, 0x00000000000000de, 0x00000000000000df, 0x00000000000000e0, 0x00000000000000e1, 0x00000000000000e2, 0x00000000000000e3, 0x00000000000000e4, 0x00000000000000e5, 0x00000000000000e6, 0x00000000000000e7, 0x00000000000000e8, 0x00000000000000e9, 0x00000000000000ea, 0x00000000000000eb, 0x00000000000000ec, 0x00000000000000ed, 0x00000000000000ee, 0x00000000000000ef, 0x00000000000000f0, 0x00000000000000f1, 0x00000000000000f2, 0x00000000000000f3, 0x00000000000000f4, 0x00000000000000f5, 0x00000000000000f6, 0x00000000000000f7, 0x00000000000000f8, 0x00000000000000f9, 0x00000000000000fa, 0x00000000000000fb, 0x00000000000000fc, 0x00000000000000fd, 0x00000000000000fe, 0x00000000000000ff]
+
+@overflow(wrap)
+fn popcount16(x: u32) -> u32 {
+    let v0 = x - ((x >> 1) & 0x55555555u32)
+    let v1 = (v0 & 0x33333333u32) + ((v0 >> 2) & 0x33333333u32)
+    let v2 = (v1 + (v1 >> 4)) & 0x0F0F0F0Fu32
+    (v2 * 0x01010101u32) >> 24
+}
+
+@inline(never)
+@overflow(wrap)
+fn scan_escape_count(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(bytes, i)
+        let m = std.simd.u8x16.in_range(v, 0, 31)
+            | std.simd.u8x16.in_range(v, 34, 34)
+            | std.simd.u8x16.in_range(v, 92, 92)
+        let mask = std.simd.boolx16.bitmask(m)
+        if mask != 0 {
+            count += popcount16(mask).to_u64()
+        }
+        i += 16
+    }
+    while i < n {
+        let b = bytes[i]
+        if b == 34 || b == 92 || b < 32 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+@inline(never)
+@overflow(wrap)
+fn escape_new(value: str, bytes: [u8]) -> str {
+    let n = bytes.len()
+    let i: u64 = 0
+    if n < 32 {
+        let count = scan_escape_count(bytes)
+        if count == 0 {
+            return value.clone()
+        }
+        let cap = n + count * 5 + 16
+        if count * 16 < n {
+            return escape_sparse_new(bytes, cap)
+        }
+        return escape_dense_new(bytes, cap)
+    }
+    let v0 = std.simd.u8x32.load(bytes, 0)
+    let m0 = std.simd.u8x32.in_range(v0, 0, 31)
+        | std.simd.u8x32.in_range(v0, 34, 34)
+        | std.simd.u8x32.in_range(v0, 92, 92)
+    if std.simd.boolx32.bitmask(m0) != 0 {
+        let count = scan_escape_count(bytes)
+        let cap = n + count * 5 + 16
+        if count * 16 < n {
+            return escape_sparse_new(bytes, cap)
+        }
+        return escape_dense_new(bytes, cap)
+    }
+    i = 32
+    let out = std.bytes.Bytes.with_capacity(0)
+    let started = false
+    let count: u64 = 0
+    let start: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load(bytes, i)
+        let m = std.simd.u8x32.in_range(v, 0, 31)
+            | std.simd.u8x32.in_range(v, 34, 34)
+            | std.simd.u8x32.in_range(v, 92, 92)
+        let mask = std.simd.boolx32.bitmask(m)
+        if mask != 0 {
+            let rest: u32 = mask
+            while rest != 0 {
+                let bit = std.u32.trailing_zeros(rest).to_u64()
+                let pos = i + bit
+                count += 1
+                if count * 16 >= n {
+                    let total = scan_escape_count(bytes)
+                    return escape_dense_new(bytes, n + total * 5 + 16)
+                }
+                if !started {
+                    out = std.bytes.Bytes.with_capacity(n + n / 4 + 16)
+                    started = true
+                }
+                if pos > start {
+                    out.push_bytes(bytes[start..pos])
+                }
+                let c = bytes[pos]
+                if c == 34 { out.push_str("\\\"") }
+                else if c == 92 { out.push_str("\\\\") }
+                else if c == 10 { out.push_str("\\n") }
+                else if c == 13 { out.push_str("\\r") }
+                else if c == 9 { out.push_str("\\t") }
+                else {
+                    out.push_str("\\u00")
+                    let hi = c >> 4
+                    let lo = c & 15
+                    out.push_byte((if hi < 10 { '0' + hi } else { 'a' + hi - 10 }) & 127)
+                    out.push_byte((if lo < 10 { '0' + lo } else { 'a' + lo - 10 }) & 127)
+                }
+                start = pos + 1
+                rest = rest & (rest - 1)
+            }
+        }
+        i += 32
+    }
+    while i < n {
+        let c = bytes[i]
+        if c == 34 || c == 92 || c < 32 {
+            count += 1
+            if count * 16 >= n {
+                let total = scan_escape_count(bytes)
+                return escape_dense_new(bytes, n + total * 5 + 16)
+            }
+            if !started {
+                out = std.bytes.Bytes.with_capacity(n + n / 4 + 16)
+                started = true
+            }
+            if i > start {
+                out.push_bytes(bytes[start..i])
+            }
+            if c == 34 { out.push_str("\\\"") }
+            else if c == 92 { out.push_str("\\\\") }
+            else if c == 10 { out.push_str("\\n") }
+            else if c == 13 { out.push_str("\\r") }
+            else if c == 9 { out.push_str("\\t") }
+            else {
+                out.push_str("\\u00")
+                let hi = c >> 4
+                let lo = c & 15
+                out.push_byte((if hi < 10 { '0' + hi } else { 'a' + hi - 10 }) & 127)
+                out.push_byte((if lo < 10 { '0' + lo } else { 'a' + lo - 10 }) & 127)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if !started {
+        return value.clone()
+    }
+    if start < n {
+        out.push_bytes(bytes[start..n])
+    }
+    out.into_str() ?? ""
+}
+
+@inline(never)
+@overflow(wrap)
+fn escape_sparse_append(value: str, bytes: [u8], mut out: str) {
+    let n = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(bytes, i)
+        let m = std.simd.u8x16.in_range(v, 0, 31)
+            | std.simd.u8x16.in_range(v, 34, 34)
+            | std.simd.u8x16.in_range(v, 92, 92)
+        let mask = std.simd.boolx16.bitmask(m)
+        if mask != 0 {
+            let rest: u32 = mask
+            while rest != 0 {
+                let bit = std.u32.trailing_zeros(rest).to_u64()
+                let pos = i + bit
+                if pos > start {
+                    out.push(value[start..pos])
+                }
+                let c = bytes[pos]
+                if c == 34 { out.push("\\\"") }
+                else if c == 92 { out.push("\\\\") }
+                else if c == 10 { out.push("\\n") }
+                else if c == 13 { out.push("\\r") }
+                else if c == 9 { out.push("\\t") }
+                else {
+                    out.push("\\u00")
+                    let hi = c >> 4
+                    let lo = c & 15
+                    out.push_byte((if hi < 10 { '0' + hi } else { 'a' + hi - 10 }) & 127)
+                    out.push_byte((if lo < 10 { '0' + lo } else { 'a' + lo - 10 }) & 127)
+                }
+                start = pos + 1
+                rest = rest & (rest - 1)
+            }
+        }
+        i += 16
+    }
+    while i < n {
+        let c = bytes[i]
+        if c == 34 || c == 92 || c < 32 {
+            if i > start {
+                out.push(value[start..i])
+            }
+            if c == 34 { out.push("\\\"") }
+            else if c == 92 { out.push("\\\\") }
+            else if c == 10 { out.push("\\n") }
+            else if c == 13 { out.push("\\r") }
+            else if c == 9 { out.push("\\t") }
+            else {
+                out.push("\\u00")
+                let hi = c >> 4
+                let lo = c & 15
+                out.push_byte(if hi < 10 { '0' + hi } else { 'a' + hi - 10 })
+                out.push_byte(if lo < 10 { '0' + lo } else { 'a' + lo - 10 })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(value[start..n])
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn escape_sparse_new(bytes: [u8], cap: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let n = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(bytes, i)
+        let m = std.simd.u8x16.in_range(v, 0, 31)
+            | std.simd.u8x16.in_range(v, 34, 34)
+            | std.simd.u8x16.in_range(v, 92, 92)
+        let mask = std.simd.boolx16.bitmask(m)
+        if mask != 0 {
+            let rest: u32 = mask
+            while rest != 0 {
+                let bit = std.u32.trailing_zeros(rest).to_u64()
+                let pos = i + bit
+                if pos > start {
+                    out.push_bytes(bytes[start..pos])
+                }
+                let c = bytes[pos]
+                if c == 34 { out.push_str("\\\"") }
+                else if c == 92 { out.push_str("\\\\") }
+                else if c == 10 { out.push_str("\\n") }
+                else if c == 13 { out.push_str("\\r") }
+                else if c == 9 { out.push_str("\\t") }
+                else {
+                    out.push_str("\\u00")
+                    let hi = c >> 4
+                    let lo = c & 15
+                    out.push_byte((if hi < 10 { '0' + hi } else { 'a' + hi - 10 }) & 127)
+                    out.push_byte((if lo < 10 { '0' + lo } else { 'a' + lo - 10 }) & 127)
+                }
+                start = pos + 1
+                rest = rest & (rest - 1)
+            }
+        }
+        i += 16
+    }
+    while i < n {
+        let c = bytes[i]
+        if c == 34 || c == 92 || c < 32 {
+            if i > start {
+                out.push_bytes(bytes[start..i])
+            }
+            if c == 34 { out.push_str("\\\"") }
+            else if c == 92 { out.push_str("\\\\") }
+            else if c == 10 { out.push_str("\\n") }
+            else if c == 13 { out.push_str("\\r") }
+            else if c == 9 { out.push_str("\\t") }
+            else {
+                out.push_str("\\u00")
+                let hi = c >> 4
+                let lo = c & 15
+                out.push_byte(if hi < 10 { '0' + hi } else { 'a' + hi - 10 })
+                out.push_byte(if lo < 10 { '0' + lo } else { 'a' + lo - 10 })
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push_bytes(bytes[start..n])
+    }
+    out.into_str() ?? ""
+}
+
+@inline(never)
+@overflow(wrap)
+fn escape_dense_new(bytes: [u8], cap: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.resize(cap, 0)
+    let dst = out.slice_mut(0, cap)
+    let pos: u64 = 0
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let c = bytes[i]
+        std.bytes.store_u64_le_slice(mut dst, pos, ESC_C[c.to_u64()])
+        pos += ESC_W[c.to_u64()].to_u64()
+        i += 1
+    }
+    out.truncate(pos)
+    out.into_str() ?? ""
+}
+
+pub fn escape_json_into(value: str, mut out: str) {
+    if out.len() == 0 {
+        out = escape_json(value)
+        return
+    }
+    let bytes: [u8] = value
+    let count = scan_escape_count(bytes)
+    if count == 0 {
+        out.push(value)
+        return
+    }
+    let cap = bytes.len() + count * 5 + 16
+    if count * 16 < bytes.len() {
+        std.text.reserve(mut out, cap)
+        escape_sparse_append(value, bytes, mut out)
+    } else {
+        let built = escape_dense_new(bytes, cap)
+        std.text.reserve(mut out, cap)
+        out.push(built)
+    }
+}
+
+pub fn escape_json(value: str) -> str {
+    let bytes: [u8] = value
+    escape_new(value, bytes)
+}
+
+pub const BODY_INLINE: u64 = 31
+
+/// A JSON body kept on the stack while it fits, spilling to an owned string only when it does not.
+pub struct Body {
+    inline: [u8; 32]
+    spill: str
+}
+
+pub fn Body.bytes(b: Body) -> [u8] {
+    if b.spill.len() > 0 {
+        let s: [u8] = b.spill
+        s
+    } else {
+        b.inline[0..b.inline[31].to_u64()]
+    }
+}
+
+pub fn Body.len(b: Body) -> u64 {
+    if b.spill.len() > 0 { b.spill.len() } else { b.inline[31].to_u64() }
+}
+
+pub fn Body.text(b: Body) -> str {
+    if b.spill.len() > 0 {
+        return b.spill.clone()
+    }
+    std.text.from_utf8_slice(b.inline[0..b.inline[31].to_u64()]) ?? ""
+}
+
+fn body_new() -> Body {
+    Body { inline: [0; 32], spill: "" }
+}
+
+@inline(always)
+fn inline_push_byte(mut out: Body, b: u8) -> bool {
+    let used = out.inline[31].to_u64()
+    if used >= BODY_INLINE {
+        return false
+    }
+    out.inline[used] = b
+    out.inline[31] = (used + 1).to_u8()
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+fn inline_push_str(mut out: Body, text: str) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let used = out.inline[31].to_u64()
+    if used + n > BODY_INLINE {
+        return false
+    }
+    if n >= 8 {
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.bytes.store_u64_le_slice(mut out.inline, used + i, std.bytes.load_u64_le(bytes, i))
+            i += 8
+        }
+        if i < n {
+            let at = n - 8
+            std.bytes.store_u64_le_slice(mut out.inline, used + at, std.bytes.load_u64_le(bytes, at))
+        }
+    } else if n >= 4 {
+        std.bytes.store_u32_le_slice(mut out.inline, used, std.bytes.load_u32_le(bytes, 0))
+        if n > 4 {
+            let at = n - 4
+            std.bytes.store_u32_le_slice(mut out.inline, used + at, std.bytes.load_u32_le(bytes, at))
+        }
+    } else if n >= 2 {
+        std.bytes.store_u16_le_slice(mut out.inline, used, std.bytes.load_u16_le(bytes, 0))
+        if n == 3 {
+            std.bytes.store_u16_le_slice(mut out.inline, used + 1, std.bytes.load_u16_le(bytes, 1))
+        }
+    } else if n == 1 {
+        out.inline[used] = bytes[0]
+    }
+    out.inline[31] = (used + n).to_u8()
+    true
+}
+@inline(always)
+@overflow(wrap)
+fn swar_json_escape(w: u64) -> bool {
+    let ones: u64 = 0x0101010101010101
+    let highs: u64 = 0x8080808080808080
+    let ctrl: u64 = 0x2020202020202020
+    let quote: u64 = 0x2222222222222222
+    let slash: u64 = 0x5c5c5c5c5c5c5c5c
+    let less = (w - ctrl) & (~w) & highs
+    let q = w ^ quote
+    let s = w ^ slash
+    let eq = ((q - ones) & (~q) | (s - ones) & (~s)) & highs
+    less | eq != 0
+}
+
+@inline(always)
+@overflow(wrap)
+fn has_json_escape(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 8 {
+        let i: u64 = 0
+        while i < n {
+            let b = bytes[i]
+            if b < 32 || b == 34 || b == 92 {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    let i: u64 = 0
+    while i + 8 <= n {
+        if swar_json_escape(std.bytes.load_u64_le(bytes, i)) {
+            return true
+        }
+        i += 8
+    }
+    if i < n && swar_json_escape(std.bytes.load_u64_le(bytes, n - 8)) {
+        return true
+    }
+    false
+}
+
+@inline(always)
+fn inline_push_escaped(mut out: Body, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let used = out.inline[31].to_u64()
+    let at: u64 = 0
+    while at < n {
+        let b = bytes[at]
+        let w = ESC_W[b.to_u64()].to_u64()
+        if used + w > BODY_INLINE {
+            return false
+        }
+        let seq = ESC_C[b.to_u64()]
+        if used + 8 <= BODY_INLINE {
+            std.bytes.store_u64_le_slice(mut out.inline, used, seq)
+        } else {
+            let k: u64 = 0
+            while k < w {
+                out.inline[used + k] = ((seq >> (k * 8)) & 255).to_u8()
+                k += 1
+            }
+        }
+        used += w
+        at += 1
+    }
+    out.inline[31] = used.to_u8()
+    true
+}
+
+@inline(always)
+fn inline_value(mut out: Body, value: str) -> bool {
+    let bytes: [u8] = value
+    if has_json_escape(bytes) {
+        inline_push_escaped(mut out, bytes)
+    } else {
+        inline_push_str(mut out, value)
+    }
+}
+fn add_body_field(mut out: str, key: str, value: str, first: bool) -> bool {
+    if value.len() == 0 {
+        return first
+    }
+    if !first {
+        out.push(",")
+    }
+    out.push("\"")
+    out.push(key)
+    out.push("\":\"")
+    escape_json_into(value, mut out)
+    out.push("\"")
+    false
+}
+
+fn json_body_heap(fields: [(str, str)]) -> str {
+    let out = std.text.with_capacity(96)
+    out.push("{")
+    let first = true
+    for field in fields {
+        let key = field.0
+        let value = field.1
+        first = add_body_field(mut out, key, value, first)
+    }
+    out.push("}")
+    out
+}
+
+@inline(always)
+fn inline_copy_at(mut out: Body, dst: u64, src: [u8]) -> () {
+    let n = src.len()
+    if n >= 8 {
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.bytes.store_u64_le_slice(mut out.inline, dst + i, std.bytes.load_u64_le(src, i))
+            i += 8
+        }
+        if i < n {
+            let at = n - 8
+            std.bytes.store_u64_le_slice(mut out.inline, dst + at, std.bytes.load_u64_le(src, at))
+        }
+    } else if n >= 4 {
+        std.bytes.store_u32_le_slice(mut out.inline, dst, std.bytes.load_u32_le(src, 0))
+        if n > 4 {
+            let at = n - 4
+            std.bytes.store_u32_le_slice(mut out.inline, dst + at, std.bytes.load_u32_le(src, at))
+        }
+    } else if n >= 2 {
+        std.bytes.store_u16_le_slice(mut out.inline, dst, std.bytes.load_u16_le(src, 0))
+        if n == 3 {
+            std.bytes.store_u16_le_slice(mut out.inline, dst + 1, std.bytes.load_u16_le(src, 1))
+        }
+    } else if n == 1 {
+        out.inline[dst] = src[0]
+    }
+}
+
+@inline(never)
+fn json_body_general(fields: [(str, str)]) -> Body {
+    let out = body_new()
+    let ok = true
+    let first = true
+    let i: u64 = 0
+    while i < fields.len() && ok {
+        if fields[i].1.len() > 0 {
+            if first {
+                if !inline_push_str(mut out, "{\"") {
+                    ok = false
+                    break
+                }
+                first = false
+            } else if !inline_push_str(mut out, ",\"") {
+                ok = false
+                break
+            }
+            if !inline_push_str(mut out, fields[i].0) || !inline_push_str(mut out, "\":\"")
+                || !inline_value(mut out, fields[i].1) || !inline_push_byte(mut out, '"') {
+                ok = false
+                break
+            }
+        }
+        i += 1
+    }
+    if ok {
+        if first {
+            if !inline_push_str(mut out, "{}") {
+                ok = false
+            }
+        } else if !inline_push_byte(mut out, '}') {
+            ok = false
+        }
+    }
+    if ok {
+        return out
+    }
+    let spill = json_body_heap(fields)
+    Body { inline: [0; 32], spill }
+}
+
+@inline(never)
+fn json_body_value_slow(key: str, value: str) -> Body {
+    let single = body_new()
+    if inline_push_str(mut single, "{\"") && inline_push_str(mut single, key)
+        && inline_push_str(mut single, "\":\"") && inline_value(mut single, value)
+        && inline_push_str(mut single, "\"}") {
+        return single
+    }
+    let spill = json_body_heap([(key.clone(), value.clone())])
+    Body { inline: [0; 32], spill }
+}
+
+@inline(always)
+@overflow(wrap)
+fn json_body_value_fast(key: str, value: str) -> Body {
+    let klen = key.len()
+    let vlen = value.len()
+    let total = klen + vlen + 7
+    if total <= BODY_INLINE && !has_json_escape(value) {
+        let single = body_new()
+        std.bytes.store_u16_le_slice(mut single.inline, 0, 0x227b)
+        inline_copy_at(mut single, 2, key)
+        std.bytes.store_u32_le_slice(mut single.inline, 2 + klen, 0x00223a22)
+        inline_copy_at(mut single, 5 + klen, value)
+        std.bytes.store_u16_le_slice(mut single.inline, 5 + klen + vlen, 0x7d22)
+        single.inline[31] = total.to_u8()
+        return single
+    }
+    return json_body_value_slow(key, value)
+}
+
+pub fn json_body(fields: [(str, str)]) -> Body {
+    let n = fields.len()
+    if n == 1 && fields[0].1.len() > 0 {
+        return json_body_value_fast(fields[0].0, fields[0].1)
+    }
+    if n == 2 {
+        if fields[0].1.len() == 0 {
+            if fields[1].1.len() > 0 {
+                return json_body_value_fast(fields[1].0, fields[1].1)
+            }
+        } else if fields[1].1.len() == 0 {
+            return json_body_value_fast(fields[0].0, fields[0].1)
+        }
+    }
+    return json_body_general(fields)
+}
+pub const LOGIN_BODY_INLINE: u64 = 96
+
+pub struct LoginBody {
+    inline: [u8; 96]
+    used: u64
+    spill: str
+}
+
+pub fn LoginBody.bytes(b: LoginBody) -> [u8] {
+    if b.spill.len() > 0 {
+        let s: [u8] = b.spill
+        s
+    } else {
+        b.inline[0..b.used]
+    }
+}
+
+pub fn LoginBody.len(b: LoginBody) -> u64 {
+    if b.spill.len() > 0 { b.spill.len() } else { b.used }
+}
+
+pub fn LoginBody.text(b: LoginBody) -> str {
+    if b.spill.len() > 0 {
+        return b.spill.clone()
+    }
+    std.text.from_utf8_slice(b.inline[0..b.used]) ?? ""
+}
+
+fn login_body_new() -> LoginBody {
+    LoginBody { inline: [0; 96], used: 0, spill: "" }
+}
+
+@inline(always)
+fn login_push_byte(mut out: LoginBody, b: u8) -> bool {
+    if out.used >= LOGIN_BODY_INLINE {
+        return false
+    }
+    out.inline[out.used] = b
+    out.used += 1
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+fn login_push_str(mut out: LoginBody, text: str) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let used = out.used
+    if used + n > LOGIN_BODY_INLINE {
+        return false
+    }
+    let i: u64 = 0
+    while i < n && used + i + 16 <= LOGIN_BODY_INLINE {
+        let v = std.simd.u8x16.load_tail(bytes, i, 0)
+        std.simd.u8x16.store(v, mut out.inline, used + i)
+        i += 16
+    }
+    if i < n {
+        let at = i
+        let base = used
+        while at < n {
+            out.inline[base + at] = bytes[at]
+            at += 1
+        }
+    }
+    out.used = used + n
+    true
+}
+
+@inline(always)
+fn login_push_escaped(mut out: LoginBody, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let base = out.used
+    let used = base
+    let at: u64 = 0
+    while at < n {
+        let b = bytes[at]
+        if b >= 32 && b != 34 && b != 92 {
+            if used >= LOGIN_BODY_INLINE {
+                return false
+            }
+            out.inline[used] = b
+            used += 1
+            at += 1
+            continue
+        }
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if used + 2 > LOGIN_BODY_INLINE {
+                return false
+            }
+            out.inline[used] = '\\'
+            out.inline[used + 1] = if b == 34 { '"' } else if b == 92 { '\\' } else if b == 10 { 'n' } else if b == 13 { 'r' } else { 't' }
+            used += 2
+        } else {
+            if used + 6 > LOGIN_BODY_INLINE {
+                return false
+            }
+            let hi = b >> 4
+            let lo = b & 15
+            out.inline[used] = '\\'
+            out.inline[used + 1] = 'u'
+            out.inline[used + 2] = '0'
+            out.inline[used + 3] = '0'
+            out.inline[used + 4] = if hi < 10 { '0' + hi } else { 'a' + hi - 10 }
+            out.inline[used + 5] = if lo < 10 { '0' + lo } else { 'a' + lo - 10 }
+            used += 6
+        }
+        at += 1
+    }
+    out.used = used
+    true
+}
+
+@inline(always)
+fn login_value(mut out: LoginBody, value: str) -> bool {
+    let bytes: [u8] = value
+    if has_json_escape(bytes) {
+        login_push_escaped(mut out, bytes)
+    } else {
+        login_push_str(mut out, value)
+    }
+}
+
+fn login_body_heap(email: str, auth: str, verification_method: str) -> str {
+    let out = std.text.with_capacity(96)
+    out.push("{")
+    let first = true
+    first = add_body_field(mut out, "email", email, first)
+    first = add_body_field(mut out, "authPW", auth, first)
+    first = add_body_field(mut out, "verificationMethod", verification_method, first)
+    out.push("}")
+    out
+}
+
+@inline(never)
+fn login_body_full(email: str, auth: str, verification_method: str) -> LoginBody {
+    let out = login_body_new()
+    let ok = if email.len() > 0 {
+        login_push_str(mut out, "{\"email\":\"") && login_value(mut out, email)
+    } else {
+        login_push_byte(mut out, '{')
+    } && (if auth.len() > 0 {
+        (if email.len() == 0 { login_push_str(mut out, "\"authPW\":\"") } else { login_push_str(mut out, "\",\"authPW\":\"") }) && login_value(mut out, auth)
+    } else {
+        true
+    }) && (if verification_method.len() > 0 {
+        (if email.len() == 0 && auth.len() == 0 { login_push_str(mut out, "\"verificationMethod\":\"") } else { login_push_str(mut out, "\",\"verificationMethod\":\"") }) && login_value(mut out, verification_method)
+    } else {
+        true
+    }) && login_push_str(mut out, "\"}")
+    if ok {
+        return out
+    }
+    let spill = login_body_heap(email, auth, verification_method)
+    let len = spill.len()
+    LoginBody { inline: [0; 96], used: len, spill }
+}
+
+pub fn login_body(email: str, auth: str, verification_method: str) -> LoginBody {
+    if verification_method.len() == 0 && email.len() > 0 && auth.len() > 0
+        && !has_json_escape(email) && !has_json_escape(auth) {
+        let out = login_body_new()
+        if login_push_str(mut out, "{\"email\":\"") && login_push_str(mut out, email)
+            && login_push_str(mut out, "\",\"authPW\":\"") && login_push_str(mut out, auth)
+            && login_push_str(mut out, "\"}") {
+            return out
+        }
+    }
+    return login_body_full(email, auth, verification_method)
+}
+
+fn code_body_heap(code: str) -> str {
+    let out = std.text.with_capacity(24)
+    out.push("{")
+    let first = true
+    first = add_body_field(mut out, "code", code, first)
+    out.push("}")
+    out
+}
+
+pub fn code_body(code: str) -> Body {
+    let out = body_new()
+    let ok = if code.len() > 0 {
+        inline_push_str(mut out, "{\"code\":\"") && inline_value(mut out, code) && inline_push_str(mut out, "\"}")
+    } else {
+        inline_push_str(mut out, "{}")
+    }
+    if ok {
+        return out
+    }
+    let spill = code_body_heap(code)
+    Body { inline: [0; 32], spill }
+}
+
+pub const TOKEN_BODY_INLINE: u64 = 192
+
+pub struct TokenBody {
+    inline: [u8; 192]
+    used: u64
+    spill: str
+}
+
+pub fn TokenBody.bytes(b: TokenBody) -> [u8] {
+    if b.spill.len() > 0 {
+        let s: [u8] = b.spill
+        s
+    } else {
+        b.inline[0..b.used]
+    }
+}
+
+pub fn TokenBody.len(b: TokenBody) -> u64 {
+    if b.spill.len() > 0 { b.spill.len() } else { b.used }
+}
+
+pub fn TokenBody.text(b: TokenBody) -> str {
+    if b.spill.len() > 0 {
+        return b.spill.clone()
+    }
+    std.text.from_utf8_slice(b.inline[0..b.used]) ?? ""
+}
+
+fn token_body_new() -> TokenBody {
+    TokenBody { inline: [0; 192], used: 0, spill: "" }
+}
+
+@inline(always)
+fn token_push_byte(mut out: TokenBody, b: u8) -> bool {
+    if out.used >= TOKEN_BODY_INLINE {
+        return false
+    }
+    out.inline[out.used] = b
+    out.used += 1
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+fn token_push_str(mut out: TokenBody, text: str) -> bool {
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let used = out.used
+    if used + n > TOKEN_BODY_INLINE {
+        return false
+    }
+    let i: u64 = 0
+    while i < n && used + i + 16 <= TOKEN_BODY_INLINE {
+        let v = std.simd.u8x16.load_tail(bytes, i, 0)
+        std.simd.u8x16.store(v, mut out.inline, used + i)
+        i += 16
+    }
+    if i < n {
+        let at = i
+        let base = used
+        while at < n {
+            out.inline[base + at] = bytes[at]
+            at += 1
+        }
+    }
+    out.used = used + n
+    true
+}
+
+@inline(always)
+fn token_push_escaped(mut out: TokenBody, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let used = out.used
+    let at: u64 = 0
+    while at < n {
+        let b = bytes[at]
+        if b >= 32 && b != 34 && b != 92 {
+            if used >= TOKEN_BODY_INLINE {
+                return false
+            }
+            out.inline[used] = b
+            used += 1
+            at += 1
+            continue
+        }
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if used + 2 > TOKEN_BODY_INLINE {
+                return false
+            }
+            out.inline[used] = '\\'
+            out.inline[used + 1] = if b == 34 { '"' } else if b == 92 { '\\' } else if b == 10 { 'n' } else if b == 13 { 'r' } else { 't' }
+            used += 2
+        } else {
+            if used + 6 > TOKEN_BODY_INLINE {
+                return false
+            }
+            let hi = b >> 4
+            let lo = b & 15
+            out.inline[used] = '\\'
+            out.inline[used + 1] = 'u'
+            out.inline[used + 2] = '0'
+            out.inline[used + 3] = '0'
+            out.inline[used + 4] = if hi < 10 { '0' + hi } else { 'a' + hi - 10 }
+            out.inline[used + 5] = if lo < 10 { '0' + lo } else { 'a' + lo - 10 }
+            used += 6
+        }
+        at += 1
+    }
+    out.used = used
+    true
+}
+
+@inline(always)
+fn token_value(mut out: TokenBody, value: str) -> bool {
+    let bytes: [u8] = value
+    if has_json_escape(bytes) {
+        token_push_escaped(mut out, bytes)
+    } else {
+        token_push_str(mut out, value)
+    }
+}
+
+fn token_body_heap(grant: str, refresh_token: str) -> str {
+    let access = if grant == "fxa-credentials" { "offline" } else { "" }
+    let out = std.text.with_capacity(184)
+    out.push("{")
+    let first = true
+    first = add_body_field(mut out, "client_id", FXA_CLIENT_ID, first)
+    first = add_body_field(mut out, "grant_type", grant, first)
+    first = add_body_field(mut out, "scope", OAUTH_SCOPE, first)
+    first = add_body_field(mut out, "refresh_token", refresh_token, first)
+    first = add_body_field(mut out, "access_type", access, first)
+    out.push("}")
+    out
+}
+
+pub fn token_body(grant: str, refresh_token: str) -> TokenBody {
+    let access = if grant == "fxa-credentials" { "offline" } else { "" }
+    let out = token_body_new()
+    let ok = token_push_str(mut out, "{\"client_id\":\"5882386c6d801776\",\"grant_type\":\"")
+        && token_value(mut out, grant)
+        && token_push_str(mut out, "\",\"scope\":\"profile https://identity.mozilla.com/apps/vpn")
+        && (if refresh_token.len() > 0 { token_push_str(mut out, "\",\"refresh_token\":\"") && token_value(mut out, refresh_token) } else { true })
+        && (if access.len() > 0 { token_push_str(mut out, "\",\"access_type\":\"offline") } else { true })
+        && token_push_str(mut out, "\"}")
+    if ok {
+        return out
+    }
+    let spill = token_body_heap(grant, refresh_token)
+    let len = spill.len()
+    TokenBody { inline: [0; 192], used: len, spill }
+}
+
+pub fn jwt_expiry(token: str) -> Option<u64> {
+    let token_bytes: [u8] = token
+    let dot1 = std.bytes.find_byte(token_bytes, 0, token_bytes.len(), '.')
+    if dot1 >= token_bytes.len() {
+        return .None
+    }
+    let payload_start = dot1 + 1
+    let dot2 = std.bytes.find_byte(token_bytes, payload_start, token_bytes.len(), '.')
+    let payload_end = if dot2 < token_bytes.len() { dot2 } else { token_bytes.len() }
+    let payload = token_bytes[payload_start..payload_end]
+    if payload.len() <= 48 {
+        let small: [u8; 36] = [0; 36]
+        let decoded = try {
+            std.enc.base64_decode_into(payload, .Standard, mut small)?
+        } catch {
+            _ => return .None,
+        }
+        let raw = small[0..decoded]
+        if !std.bytes.is_valid_utf8(raw) {
+            return .None
+        }
+        return top_level_exp(raw)
+    }
+    if payload.len() <= 84 {
+        let small: [u8; 64] = [0; 64]
+        let decoded = try {
+            std.enc.base64_decode_into(payload, .Standard, mut small)?
+        } catch {
+            _ => return .None,
+        }
+        let raw = small[0..decoded]
+        if !std.bytes.is_valid_utf8(raw) {
+            return .None
+        }
+        return top_level_exp(raw)
+    }
+    let stack: [u8; 512] = [0u8; 512]
+    let decoded = try {
+        std.enc.base64_decode_into(payload, .Standard, mut stack)?
+    } catch {
+        _ => 0u64
+    }
+    if decoded != 0 || payload.len() == 0 {
+        let raw = stack[0..decoded]
+        if !std.bytes.is_valid_utf8(raw) {
+            return .None
+        }
+        return top_level_exp(raw)
+    }
+    let owned = try {
+        std.enc.base64_decode_vec(payload, .Standard)?
+    } catch {
+        _ => return .None,
+    }
+    let raw = owned.view_of()
+    if !std.bytes.is_valid_utf8(raw) {
+        return .None
+    }
+    top_level_exp(raw)
+}
+
+fn json_space(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            at += 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+fn json_string_end(bytes: [u8], start: u64) -> Option<u64> {
+    let at = start + 1
+    while at < bytes.len() {
+        let b = bytes[at]
+        if b == '\\' {
+            at += 2
+        } else if b == '"' {
+            return .Some(at + 1)
+        } else {
+            at += 1
+        }
+    }
+    .None
+}
+
+fn json_hex4(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() {
+        return .None
+    }
+    let value: u32 = 0
+    for offset in 0..4 {
+        let d = hex_digit(bytes[at + offset])
+        if d is .None {
+            return .None
+        }
+        value = (value << 4) | (d ?? 0).to_u32()
+    }
+    .Some(value)
+}
+
+fn json_char(bytes: [u8], at: u64, to: u64) -> Option<(u32, u64)> {
+    if at >= to {
+        return .None
+    }
+    let byte = bytes[at]
+    if byte != '\\' {
+        return .Some((byte.to_u32(), at + 1))
+    }
+    if at + 1 >= to {
+        return .None
+    }
+    let esc = bytes[at + 1]
+    let next = at + 2
+    if esc == '"' {
+        return .Some((34, next))
+    }
+    if esc == '\\' {
+        return .Some((92, next))
+    }
+    if esc == '/' {
+        return .Some((47, next))
+    }
+    if esc == 'b' {
+        return .Some((8, next))
+    }
+    if esc == 'f' {
+        return .Some((12, next))
+    }
+    if esc == 'n' {
+        return .Some((10, next))
+    }
+    if esc == 'r' {
+        return .Some((13, next))
+    }
+    if esc == 't' {
+        return .Some((9, next))
+    }
+    if esc == 'u' {
+        if next + 4 > to {
+            return .None
+        }
+        let first = json_hex4(bytes, next) ?? return .None
+        let after = next + 4
+        if first >= 0xd800 && first < 0xdc00 {
+            if after + 6 > to || bytes[after] != '\\' || bytes[after + 1] != 'u' {
+                return .None
+            }
+            let second = json_hex4(bytes, after + 2) ?? return .None
+            if second < 0xdc00 || second >= 0xe000 {
+                return .None
+            }
+            let cp = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+            return .Some((cp, after + 6))
+        }
+        if first >= 0xdc00 && first < 0xe000 {
+            return .None
+        }
+        return .Some((first, after))
+    }
+    .None
+}
+
+fn json_name_is(bytes: [u8], from: u64, to: u64, name: [u8]) -> bool {
+    let at = from
+    let want: u64 = 0
+    while at < to {
+        let decoded = json_char(bytes, at, to)
+        if decoded is .None {
+            return false
+        }
+        let pair = decoded ?? (0, at)
+        let ch = pair.0
+        let next = pair.1
+        if want >= name.len() || ch != name[want].to_u32() {
+            return false
+        }
+        want += 1
+        at = next
+    }
+    want == name.len()
+}
+
+fn json_skip(bytes: [u8], from: u64) -> Option<u64> {
+    let start = json_space(bytes, from)
+    if start >= bytes.len() {
+        return .None
+    }
+    let b = bytes[start]
+    if b == '"' {
+        return json_string_end(bytes, start)
+    }
+    if b == '{' || b == '[' {
+        let depth: u64 = 0
+        let off = start
+        while off < bytes.len() {
+            let c = bytes[off]
+            if c == '"' {
+                let end = json_string_end(bytes, off)
+                if end is .None {
+                    return .None
+                }
+                off = end ?? off
+                continue
+            }
+            if c == '{' || c == '[' {
+                depth += 1
+            } else if c == '}' || c == ']' {
+                depth -= 1
+                if depth == 0 {
+                    return .Some(off + 1)
+                }
+            }
+            off += 1
+        }
+        return .None
+    }
+    let off = start
+    while off < bytes.len() {
+        let c = bytes[off]
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            break
+        }
+        off += 1
+    }
+    if off == start {
+        .None
+    } else {
+        .Some(off)
+    }
+}
+
+fn json_number_ok(token: [u8]) -> bool {
+    if token.len() == 0 {
+        return false
+    }
+    let at: u64 = 0
+    let first = token[0]
+    if first == '0' {
+        at = 1
+    } else if first >= '1' && first <= '9' {
+        at = 1
+        while at < token.len() && token[at] >= '0' && token[at] <= '9' {
+            at += 1
+        }
+    } else {
+        return false
+    }
+    if at < token.len() && token[at] == '.' {
+        at += 1
+        let start = at
+        while at < token.len() && token[at] >= '0' && token[at] <= '9' {
+            at += 1
+        }
+        if at == start {
+            return false
+        }
+    }
+    if at < token.len() && (token[at] == 'e' || token[at] == 'E') {
+        at += 1
+        if at < token.len() && (token[at] == '+' || token[at] == '-') {
+            at += 1
+        }
+        let start = at
+        while at < token.len() && token[at] >= '0' && token[at] <= '9' {
+            at += 1
+        }
+        if at == start {
+            return false
+        }
+    }
+    at == token.len()
+}
+
+fn json_exp_value(token: [u8]) -> Option<u64> {
+    if !json_number_ok(token) {
+        return .None
+    }
+    let head: [u8; 39] = [0u8; 39]
+    let head_len: u64 = 0
+    let digits: u64 = 0
+    let fraction: i64 = 0
+    let seen = false
+    let dotted = false
+    let at: u64 = 0
+    while at < token.len() {
+        let b = token[at]
+        if b >= '0' && b <= '9' {
+            if b != '0' {
+                seen = true
+            }
+            if seen {
+                digits += 1
+                if head_len < 39 {
+                    head[head_len] = b - '0'
+                    head_len += 1
+                }
+            }
+            if dotted {
+                fraction += 1
+            }
+        } else if b == '.' {
+            dotted = true
+        } else if b == 'e' || b == 'E' {
+            break
+        }
+        at += 1
+    }
+    let exponent: i64 = 0
+    if at < token.len() && (token[at] == 'e' || token[at] == 'E') {
+        at += 1
+        let negative = at < token.len() && token[at] == '-'
+        if at < token.len() && (token[at] == '+' || token[at] == '-') {
+            at += 1
+        }
+        while at < token.len() {
+            let b = token[at]
+            if b < '0' || b > '9' {
+                break
+            }
+            exponent = exponent.saturating_mul(10).saturating_add((b - '0').to_i64())
+            at += 1
+        }
+        if negative {
+            exponent = -exponent
+        }
+    }
+    if at != token.len() {
+        return .None
+    }
+    if !seen {
+        return .Some(0)
+    }
+    let shift = exponent.saturating_sub(fraction)
+    let kept: u64 = if shift >= 0 {
+        if digits > 20i64.saturating_sub(shift).to_u64() {
+            return .None
+        }
+        digits
+    } else {
+        let drop = shift.unsigned_abs()
+        if drop >= digits {
+            return .Some(0)
+        }
+        digits - drop
+    }
+    if kept > 20 || kept > head_len {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..kept {
+        value = value * 10 + head[i].to_u64()
+    }
+    if shift >= 0 {
+        let step = 0
+        while step < shift {
+            value = value * 10
+            step += 1
+        }
+    }
+    .Some(value)
+}
+
+fn top_level_exp(bytes: [u8]) -> Option<u64> {
+    let at = json_space(bytes, 0)
+    if at >= bytes.len() || bytes[at] != '{' {
+        return .None
+    }
+    at = json_space(bytes, at + 1)
+    if at >= bytes.len() || bytes[at] == '}' {
+        return .None
+    }
+    let expiry: Option<u64> = .None
+    loop {
+        if at >= bytes.len() || bytes[at] != '"' {
+            return .None
+        }
+        let name_end = json_string_end(bytes, at) ?? return .None
+        let is_exp = json_name_is(bytes, at + 1, name_end - 1, "exp")
+        at = json_space(bytes, name_end)
+        if at >= bytes.len() || bytes[at] != ':' {
+            return .None
+        }
+        at = json_space(bytes, at + 1)
+        let end = json_skip(bytes, at) ?? return .None
+        if is_exp {
+            if expiry is .Some(_) {
+                return .None
+            }
+            expiry = .Some(json_exp_value(bytes[at..end]) ?? return .None)
+        }
+        at = json_space(bytes, end)
+        if at >= bytes.len() {
+            return .None
+        }
+        let b = bytes[at]
+        if b == ',' {
+            at = json_space(bytes, at + 1)
+        } else if b == '}' {
+            if json_space(bytes, at + 1) != bytes.len() {
+                return .None
+            }
+            return expiry
+        } else {
+            return .None
+        }
+    }
+}

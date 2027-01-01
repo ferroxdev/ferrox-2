@@ -1,0 +1,344 @@
+namespace foxy
+
+fn ch_test_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let b: [u8] = text
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+fn ch_test_reply(status: u16, headers: Vec<(str, str)>, body: str) -> HttpReply {
+    HttpReply { status, headers: headers.clone(), body: ch_test_bytes(body) }
+}
+
+fn ch_test_header(jar: Jar, host: str) -> str {
+    jar.header(host) ?? ""
+}
+
+fn ch_test_num(value: u64) -> str {
+    let out = std.text.with_capacity(8)
+    std.text.push_u64(mut out, value)
+    out
+}
+
+test "challenge cookie answers the host that set it and no other" {
+    provide { std.sys.Host } {
+        let jar = Jar.new()
+        let headers: Vec<(str, str)> = [("Set-Cookie".clone(), "_fs_chl=abc; Path=/; Domain=.firefox.com".clone())]
+        jar.absorb("api.accounts.firefox.com".clone(), ch_test_reply(200, headers, ""))
+        let headers2: Vec<(str, str)> = [("Set-Cookie".clone(), "edge=x1; Path=/".clone())]
+        jar.absorb("vpn.mozilla.org".clone(), ch_test_reply(200, headers2, ""))
+        assert ch_test_header(jar.clone(), "api.accounts.firefox.com".clone()) == "_fs_chl=abc"
+        assert ch_test_header(jar.clone(), "accounts.firefox.com".clone()) == "_fs_chl=abc"
+        assert ch_test_header(jar.clone(), "vpn.mozilla.org".clone()) == "edge=x1"
+        assert jar.header("api.vpn.mozilla.org".clone()) is .None
+        assert jar.header("example.org".clone()) is .None
+    }
+}
+
+test "challenge cookie set for a mixed case host answers that host" {
+    provide { std.sys.Host } {
+        let jar = Jar.new()
+        let headers: Vec<(str, str)> = [("Set-Cookie".clone(), "edge=abc; Path=/".clone())]
+        jar.absorb("API.Accounts.Firefox.com".clone(), ch_test_reply(200, headers, ""))
+        assert ch_test_header(jar, "API.Accounts.Firefox.com".clone()) == "edge=abc"
+        assert ch_test_header(jar, "api.accounts.firefox.com".clone()) == "edge=abc"
+    }
+}
+
+test "challenge cookie malformed pair changes nothing" {
+    provide { std.sys.Host } {
+        let jar = Jar.new()
+        let headers: Vec<(str, str)> = [("Set-Cookie".clone(), "novalue".clone())]
+        jar.absorb("h".clone(), ch_test_reply(200, headers, ""))
+        assert jar.header("h".clone()) is .None
+    }
+}
+
+test "challenge cookie shared across hosts under domain" {
+    provide { std.sys.Host } {
+        let jar = Jar.new()
+        let headers: Vec<(str, str)> = [("set-cookie".clone(), "a=1; Domain=firefox.com".clone())]
+        jar.absorb("api.accounts.firefox.com".clone(), ch_test_reply(200, headers, ""))
+        assert ch_test_header(jar.clone(), "api.accounts.firefox.com".clone()) == "a=1"
+        assert jar.header("vpn.mozilla.org".clone()) is .None
+    }
+}
+
+test "challenge cookie exclusions and ordering" {
+    provide { std.sys.Host } {
+        let jar = Jar.new()
+        let headers: Vec<(str, str)> = [
+            ("Set-Cookie".clone(), "b=2; Path=/".clone()),
+            ("Set-Cookie".clone(), "a=1; Path=/".clone()),
+        ]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers, ""))
+        assert ch_test_header(jar.clone(), "h.example".clone()) == "a=1; b=2"
+        let headers2: Vec<(str, str)> = [("Set-Cookie".clone(), "c=abc\"tail; Path=/".clone())]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers2, ""))
+        assert ch_test_header(jar.clone(), "h.example".clone()) == "a=1; b=2; c=abc"
+        let headers3: Vec<(str, str)> = [("Set-Cookie".clone(), "d=1; Domain=com".clone())]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers3, ""))
+        let headers4: Vec<(str, str)> = [("Set-Cookie".clone(), "e=1; Domain=other.example".clone())]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers4, ""))
+        assert ch_test_header(jar.clone(), "h.example".clone()) == "a=1; b=2; c=abc"
+        let headers_zero: Vec<(str, str)> = [("Set-Cookie".clone(), "a=; Max-Age=+000; Path=/".clone())]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers_zero, ""))
+        assert ch_test_header(jar.clone(), "h.example".clone()) == "b=2; c=abc"
+        let headers_expire: Vec<(str, str)> = [("Set-Cookie".clone(), "b=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/".clone())]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers_expire, ""))
+        assert ch_test_header(jar.clone(), "h.example".clone()) == "c=abc"
+        let long_name = std.text.repeat("n", 129)
+        let long_value = std.text.repeat("v", 4097)
+        let headers_long_name: Vec<(str, str)> = [("Set-Cookie".clone(), std.text.concat(long_name, "=1".clone()))]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers_long_name, ""))
+        let headers_long_value: Vec<(str, str)> = [("Set-Cookie".clone(), std.text.concat("ok=".clone(), long_value))]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers_long_value, ""))
+        assert ch_test_header(jar.clone(), "h.example".clone()) == "c=abc"
+        let headers_replace: Vec<(str, str)> = [("Set-Cookie".clone(), "c=new; Domain=h.example".clone())]
+        jar.absorb("h.example".clone(), ch_test_reply(200, headers_replace, ""))
+        assert ch_test_header(jar.clone(), "h.example".clone()) == "c=new"
+    }
+}
+
+test "challenge cookie bounded jar evicts the sorted first entry" {
+    provide { std.sys.Host } {
+        let jar = Jar.new()
+        let i: u64 = 0
+        while i < 128 {
+            let n = std.text.concat("k", ch_test_num(i))
+            let line = std.text.concat(n, "=v".clone())
+            let headers: Vec<(str, str)> = [("Set-Cookie".clone(), line)]
+            jar.absorb("h".clone(), ch_test_reply(200, headers, ""))
+            i += 1
+        }
+        assert jar.items.len() == 128
+        let extra: Vec<(str, str)> = [("Set-Cookie".clone(), "zz=1".clone())]
+        jar.absorb("h".clone(), ch_test_reply(200, extra, ""))
+        assert jar.items.len() == 128
+        let header = ch_test_header(jar, "h".clone())
+        assert !std.text.contains(header.clone(), "k0=v")
+        assert std.text.contains(header, "zz=1")
+    }
+}
+
+test "challenge agents name themselves and their accept" {
+    assert Agent.user_agent(.Api, "") == API_USER_AGENT
+    assert Agent.accept(.Page) == HTML_ACCEPT
+    assert Agent.accept(.Text) == "text/plain"
+    assert Agent.accept(.TextApi) == "text/plain"
+    assert Agent.user_agent(.TextApi, "") == Agent.user_agent(.Api, "")
+    assert Agent.user_agent(.TextApi, "") != Agent.user_agent(.Text, "")
+    assert Agent.user_agent(.Page, "") == Agent.user_agent(.Text, "")
+    assert Agent.user_agent(.Api, "") != Agent.user_agent(.Page, "")
+    assert std.text.contains(Agent.user_agent(.Page, ""), "Firefox")
+    assert Agent.user_agent(.Fxa, "") == Agent.user_agent(.Page, "")
+    assert Agent.user_agent(.Fxa, "") != Agent.user_agent(.Api, "")
+    assert Agent.accept(.Fxa) == JSON_ACCEPT
+    assert Agent.user_agent(.Fxa, "custom") == "custom"
+}
+
+test "challenge pinned identity is a desktop firefox" {
+    assert std.text.ends_with(FIREFOX_VERSION, ".0")
+    assert std.text.contains(BROWSER_AGENT, "rv:159.0")
+    assert std.text.contains(BROWSER_AGENT, "Firefox/159.0")
+    assert std.text.contains(BROWSER_AGENT, "X11; Linux x86_64")
+}
+
+test "challenge only accounts hosts are asked as fxa" {
+    assert is_fxa_host("accounts.firefox.com")
+    assert is_fxa_host("oauth.accounts.firefox.com")
+    assert is_fxa_host("API.ACCOUNTS.FIREFOX.COM")
+    assert !is_fxa_host("firefox.settings.services.mozilla.com")
+    assert !is_fxa_host("vpn.mozilla.org")
+    assert !is_fxa_host("accounts.firefox.com.evil")
+    assert !is_fxa_host("evilaccounts.firefox.com")
+}
+
+test "challenge solver identities and page headers" {
+    let fxa_agents = ch_solver_agents(.Fxa)
+    assert fxa_agents.len() == 1
+    assert fxa_agents[0] is .Page
+    let api_agents = ch_solver_agents(.Api)
+    assert api_agents.len() == 2
+    assert api_agents[0] is .Page
+    assert api_agents[1] is .PageApi
+    let root = ch_page_headers(.None)
+    let has_navigate = false
+    let has_upgrade = false
+    for pair in root {
+        if pair.0 == "Sec-Fetch-Mode" && pair.1 == "navigate" {
+            has_navigate = true
+        }
+        if pair.0 == "Upgrade-Insecure-Requests" && pair.1 == "1" {
+            has_upgrade = true
+        }
+    }
+    assert has_navigate
+    assert has_upgrade
+    let script = ch_page_headers(.Some("https://accounts.firefox.com/".clone()))
+    let has_referer = false
+    for pair in script {
+        if pair.0 == "Referer" && pair.1 == "https://accounts.firefox.com/" {
+            has_referer = true
+        }
+    }
+    assert has_referer
+    let cors = ch_cors_headers("https://accounts.firefox.com/".clone())
+    let has_mode = false
+    for pair in cors {
+        if pair.0 == "Sec-Fetch-Mode" && pair.1 == "cors" {
+            has_mode = true
+        }
+    }
+    assert has_mode
+}
+
+test "challenge proof of work finds the named pair and rejects bad targets" {
+    let found = solve_pow("abc".clone(), "3d4a55162efc1fe10095617774a5b90f9bb7f7aa1582db9ef29af9733621c1af".clone()) ?? [0u8, 0u8]
+    assert found[0] == '5'
+    assert found[1] == 'Z'
+    let missing = std.text.repeat("0", 64)
+    assert solve_pow("abc".clone(), missing) is .None
+    assert solve_pow("abc".clone(), "abcd".clone()) is .None
+    let long = std.text.repeat("a", 4097)
+    assert solve_pow(long, "00".clone()) is .None
+    let found2 = solve_pow("base".clone(), "ccce05735bac60241717563dd6a040600190ddf1f0ba99c1e18984911645a637".clone()) ?? [0u8, 0u8]
+    assert found2[0] == 'a'
+    assert found2[1] == '0'
+    let other = solve_pow("base".clone(), "8b11b0819961b45794bdc515c3b987ed5c5cf5e1783ad3f990b0af043dba471e".clone()) ?? [0u8, 0u8]
+    assert other[0] == '5'
+    assert other[1] == 'Z'
+}
+
+test "challenge body names page and origin" {
+    let page = "<html>Client Challenge <script src=\"https://api.accounts.firefox.com/_fs-ch-abc/script.js\"></script></html>"
+    assert looks_like_challenge(page.clone())
+    assert origin_of(page) == .Some("https://api.accounts.firefox.com".clone())
+    let unrelated = "<a href=\"https://www.mozilla.org/privacy\">x</a><script src=\"https://oauth.accounts.firefox.com/_fs-ch-def/script.js\"></script>"
+    assert origin_of(unrelated) == .Some("https://oauth.accounts.firefox.com".clone())
+    assert origin_of("nothing here".clone()) is .None
+    assert !looks_like_challenge("<html>welcome</html>".clone())
+    assert looks_like_challenge("fst-post-back /_fs-ch-1".clone())
+    assert looks_like_challenge("script.js /_fs-ch-1".clone())
+}
+
+test "challenge trusted origin is own or firefox" {
+    let own = "oauth.accounts.firefox.com"
+    assert trusted_origin("https://oauth.accounts.firefox.com".clone(), own.clone())
+    assert trusted_origin("https://api.accounts.firefox.com".clone(), own.clone())
+    assert trusted_origin("https://API.ACCOUNTS.FIREFOX.COM".clone(), own.clone())
+    assert !trusted_origin("https://api.accounts.firefox.com:8443".clone(), own.clone())
+    assert !trusted_origin("https://evil.example".clone(), own.clone())
+    assert !trusted_origin("https://firefox.com.evil".clone(), own.clone())
+    assert !trusted_origin("HTTPS://api.accounts.firefox.com".clone(), own)
+}
+
+test "challenge prefix and init picks the last valid call" {
+    assert prefix_of("<html>go to /_fs-ch-3f9a2b/x.js now</html>".clone()) == .Some("/_fs-ch-3f9a2b".clone())
+    assert prefix_of("<html>nothing</html>".clone()) is .None
+    assert prefix_of("/_fs-ch-".clone()) is .None
+    let script = "function init(){}\ninit([{\"ty\":\"pow\"}],\"scaffold\",\"x\");init([{\"ty\":\"pow\"},{\"ty\":\"clientmetrics\"}],\"live\",\"y\");"
+    let parsed = parse_init(script.clone()) ?? ("".clone(), "".clone())
+    assert parsed.0 == "[{\"ty\":\"pow\"},{\"ty\":\"clientmetrics\"}]"
+    assert parsed.1 == "live"
+    assert parse_init("no init here".clone()) is .None
+    assert parse_init("init(\"not a list\",\"t\",\"x\")".clone()) is .None
+    let trailing = "init([{\"ty\":\"pow\"}],\"good\",\"x\"); init(\"bad\",\"t\",\"y\")"
+    let parsed_trailing = parse_init(trailing.clone()) ?? ("".clone(), "".clone())
+    assert parsed_trailing.1 == "good"
+    let bracket = "init([{\"ty\":\"pow\",\"data\":{\"base\":\"a]b\"}}],\"tok\",\"x\")"
+    let parsed_bracket = parse_init(bracket.clone()) ?? ("".clone(), "".clone())
+    assert parsed_bracket.1 == "tok"
+    assert parsed_bracket.0 == "[{\"ty\":\"pow\",\"data\":{\"base\":\"a]b\"}}]"
+    let parsed_trailing_extra = parse_init("init([{\"ty\":\"pow\"}],\"tok\",\"x\") trailing".clone()) ?? ("".clone(), "".clone())
+    assert parsed_trailing_extra.0 == "[{\"ty\":\"pow\"}]"
+    assert parsed_trailing_extra.1 == "tok"
+    assert parse_init("init([{\"ty\":\"pow\"}]x,\"tok\")".clone()) is .None
+    assert ch_json_complete("{\"a\":1}".clone())
+    assert ch_json_complete(" {\"a\":1} \n".clone())
+    assert !ch_json_complete("{\"a\":1} x".clone())
+}
+
+test "challenge token encoded like a query" {
+    assert challenge_encode("a+b/c=d".clone()) == "a%2Bb%2Fc%3Dd"
+    assert challenge_encode("abcXYZ019-_.~".clone()) == "abcXYZ019-_.~"
+    assert challenge_encode("a b".clone()) == "a%20b"
+}
+
+test "challenge captcha image read from data url or base64" {
+    let raw: [u8; 4] = [0xde, 0xad, 0xbe, 0xef]
+    let coded = base64_encode(raw)
+    let data = std.text.concat("data:image/png;base64,".clone(), coded.clone())
+    let from_data = captcha_image(data.clone()) ?? Vec.new()
+    assert from_data.len() == 4
+    assert from_data[0] == 0xde && from_data[3] == 0xef
+    let from_bare = captcha_image(coded.clone()) ?? Vec.new()
+    assert from_bare.len() == 4
+    assert captcha_extension(data) == "png"
+    assert captcha_extension(coded.clone()) == "jpg"
+    assert captcha_image("!!!".clone()) is .None
+    let url = captcha_data_url(from_bare.view_of(), captcha_extension(coded))
+    assert url == std.text.concat("data:image/jpg;base64,".clone(), "3q2+7w==".clone())
+}
+
+test "challenge captcha answer keeps alnum" {
+    assert sanitize_captcha("  Ab3-x\n".clone()) == .Some("Ab3x".clone())
+    assert sanitize_captcha("---".clone()) is .None
+    assert sanitize_captcha("éA1".clone()) == .Some("A1".clone())
+}
+
+test "challenge vision request shape" {
+    let body = ch_vision_body("m1".clone(), "data:image/png;base64,AA".clone())
+    assert std.text.contains(body.clone(), "\"model\":\"m1\"")
+    assert std.text.contains(body.clone(), "\"url\":\"data:image/png;base64,AA\"")
+    assert std.text.contains(body.clone(), "Read CAPTCHA characters exactly")
+    assert std.text.contains(body, "\"temperature\":0,\"max_tokens\":32")
+    assert ch_vision_url("https://api.example/v1".clone()) == "https://api.example/v1/chat/completions"
+    assert ch_vision_url("https://api.example".clone()) == "https://api.example/v1/chat/completions"
+}
+
+test "challenge http date parses the three forms and rejects edge values" {
+    assert http_date("Thu, 01 Jan 1970 00:00:00 GMT".clone()) == .Some(0)
+    assert http_date("Thursday, 01-Jan-70 00:00:00 GMT".clone()) == .Some(0)
+    assert http_date("Thu Jan  1 00:00:00 1970".clone()) == .Some(0)
+    assert http_date("Fri, 01 Jan 1960 00:00:00 GMT".clone()) == .Some(0)
+    assert http_date("Thu, 01 Jan 999999999999999999 00:00:00 GMT".clone()) is .None
+    assert http_date("Thu, 01 Jan 1970 00:00:00 gmt".clone()) is .None
+    assert http_date("Thursday, 01-Jan-70-extra 00:00:00 GMT".clone()) == .Some(0)
+    assert http_date("Thu, +1 Jan 1970 +00:+00:+00 GMT".clone()) == .Some(0)
+    assert http_date("Thu, 4294967296 Jan 1970 00:00:00 GMT".clone()) is .None
+    assert http_date("Thu, 01 January 1970 00:00:00 GMT".clone()) == .Some(0)
+    assert http_date("Thu, 01 Jan 1970 24:00:00 GMT".clone()) is .None
+    assert http_date("Thu, 01 Jan 1970 00:60:00 GMT".clone()) is .None
+    assert http_date("Thu, 01 Jan 1970 00:00:61 GMT".clone()) is .None
+    assert http_date("Thu, 01 Jan 1970 00:00:60 GMT".clone()) == .Some(60)
+    assert http_date("Thu, 01 Jan 1970 00:00:00 GMT extra".clone()) is .None
+    assert http_date("01 Jan 2020".clone()) is .None
+    assert http_date("Thu, 00 Jan 1970 00:00:00 GMT".clone()) is .None
+    assert http_date("Thu, 32 Jan 1970 00:00:00 GMT".clone()) is .None
+    assert http_date("Thu, 01 Foo 1970 00:00:00 GMT".clone()) is .None
+    assert http_date("Thu, 01 Jan 1600 00:00:00 GMT".clone()) is .None
+    assert http_date("Fri, 31 Dec 9999 23:59:59 GMT".clone()) is .Some(253402300799)
+    let padded = http_date("Thu, 01 Jan 1970 00:00:00 GMT".clone()) ?? 1
+    assert padded == 0
+}
+
+test "challenge parse_i64 digits handles signs and limits" {
+    assert ch_parse_i64_digits("0".clone()) == .Some(0)
+    assert ch_parse_i64_digits("+00042".clone()) == .Some(42)
+    assert ch_parse_i64_digits("-00042".clone()) == .Some(-42)
+    assert ch_parse_i64_digits(" 1".clone()) is .None
+    assert ch_parse_i64_digits("-9223372036854775808".clone()) == .Some(-9223372036854775807 - 1)
+    assert ch_parse_i64_digits("9223372036854775807".clone()) == .Some(9223372036854775807)
+    assert ch_parse_i64_digits("9223372036854775808".clone()) is .None
+    assert ch_parse_i64_digits("+".clone()) is .None
+    assert ch_parse_i64_digits("".clone()) is .None
+    assert ch_parse_u32_digits("+00042".clone()) == .Some(42)
+    assert ch_parse_u32_digits("4294967295".clone()) == .Some(4294967295)
+    assert ch_parse_u32_digits("4294967296".clone()) is .None
+    assert ch_parse_u32_digits("999999999999999999999".clone()) is .None
+    assert ch_parse_u32_digits("-1".clone()) is .None
+}

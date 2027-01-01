@@ -1,0 +1,677 @@
+namespace foxy
+
+test "carrier order and failure mapping match the reference" {
+    let auto = carrier_order("auto".clone())
+    assert auto.len() == 3
+    assert auto[0] == "h2"
+    assert auto[1] == "h1"
+    assert auto[2] == "h3"
+    let h3 = carrier_order("h3".clone())
+    assert h3[0] == "h3"
+    assert h3[1] == "h2"
+    assert h3[2] == "h1"
+    let h2 = carrier_order("h2".clone())
+    assert h2.len() == 3 && h2[0] == "h2" && h2[1] == "h2" && h2[2] == "h2"
+    let h1 = carrier_order("h1".clone())
+    assert h1.len() == 3 && h1[0] == "h1" && h1[1] == "h1" && h1[2] == "h1"
+    let odd = carrier_order("other".clone())
+    assert odd[0] == "h2" && odd[2] == "h3"
+
+    assert failure_reply(FoxyError.Rejected { status: 502 }) == 0x04
+    assert failure_reply(FoxyError.Rejected { status: 503 }) == 0x04
+    assert failure_reply(FoxyError.Rejected { status: 504 }) == 0x04
+    assert failure_reply(FoxyError.BlockedHost { status: 403 }) == 0x04
+    assert failure_reply(FoxyError.Rejected { status: 403 }) == 0x01
+    assert failure_reply(FoxyError.Rejected { status: 407 }) == 0x01
+    assert failure_reply(FoxyError.Stream) == 0x06
+    assert failure_reply(FoxyError.Frame) == 0x01
+    assert failure_reply(FoxyError.Io) == 0x01
+    assert failure_reply(FoxyError.Untrusted) == 0x01
+    assert failure_reply(FoxyError.Message { text: "x".clone() }) == 0x01
+
+    assert error_text(FoxyError.Rejected { status: 502 }) == "edge answered 502"
+    assert error_text(FoxyError.BlockedHost { status: 403 }) == "edge will not carry this target (403)"
+    assert error_text(FoxyError.Stream) == "the edge closed the stream"
+    assert error_text(FoxyError.Frame) == "the edge sent a frame the carrier cannot read"
+    assert error_text(FoxyError.Io) == "the carrier io failed"
+    assert error_text(FoxyError.Untrusted) == "this device does not trust the edge's certificate"
+    assert error_text(FoxyError.Message { text: "why".clone() }) == "why"
+
+    assert foxy_pass_rejected(401)
+    assert foxy_pass_rejected(403)
+    assert foxy_pass_rejected(407)
+    assert !foxy_pass_rejected(408)
+    assert !foxy_pass_rejected(429)
+}
+
+fn core_test_limited_state(
+    pool: std.sync.Shared<std.sync.Mutex<H2PoolState>>,
+) -> (u64, u32) {
+    std.sync.Shared.with_mutex<H2PoolState, (u64, u32)>(
+        pool,
+        |mut state: H2PoolState| -> (u64, u32) { (state.limited_until, state.limited_strikes) },
+    )
+}
+
+test "carrier silence and edge rest state follow windows and windows clear" {
+    provide { quic.Native, FoxyNet, std.sys.Host, tls.Disabled } {
+        let pool = new_h2_pool()
+        let now = epoch_secs()
+        assert !carrier_blocked(pool, 1, "edge.test".clone(), 443)
+        remember_unanswered(pool, 1, "EDGE.test".clone(), 443, now + 60)
+        assert carrier_blocked(pool, 1, "edge.TEST".clone(), 443)
+        assert !carrier_blocked(pool, 2, "edge.test".clone(), 443)
+        assert !carrier_blocked(pool, 1, "edge.test".clone(), 8443)
+        remember_unanswered(pool, 1, "edge.test".clone(), 443, now - 1)
+        assert !carrier_blocked(pool, 1, "edge.test".clone(), 443)
+        remember_unanswered(pool, 1, "edge.test".clone(), 443, now + 60)
+        carrier_answered(pool, 1, "Edge.Test".clone(), 443)
+        assert !carrier_blocked(pool, 1, "edge.test".clone(), 443)
+
+        assert !edge_resting(pool, "edge.test".clone(), 443)
+        note_edge_end(pool, "edge.test".clone(), 443, 1_000_000u64)
+        assert !edge_resting(pool, "edge.test".clone(), 443)
+        note_edge_end(pool, "EDGE.test".clone(), 443, 1_000_000u64)
+        assert edge_resting(pool, "edge.test".clone(), 443)
+        assert !edge_resting(pool, "edge.test".clone(), 8443)
+        note_edge_end(pool, "edge.test".clone(), 443, 300_000_000_000u64)
+        assert !edge_resting(pool, "edge.test".clone(), 443)
+        note_edge_end(pool, "steady.test".clone(), 443, 300_000_000_000u64)
+        assert !edge_resting(pool, "steady.test".clone(), 443)
+
+        let other = new_h2_pool()
+        note_edge_end(other, "edge.test".clone(), 443, 300_000_000_000u64)
+        note_edge_end(other, "edge.test".clone(), 443, 1_000u64)
+        assert !edge_resting(other, "edge.test".clone(), 443)
+        note_edge_end(other, "edge.test".clone(), 443, 1_000u64)
+        assert edge_resting(other, "edge.test".clone(), 443)
+        std.sync.Shared.release_mutex_with<H2PoolState>(move other, drop_pool_state)
+        std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+    }
+}
+
+test "lane auth latches, rate backoff and selected carrier track transitions" {
+    provide { quic.Native, FoxyNet, std.sys.Host, tls.Disabled } {
+        let pool = new_h2_pool()
+        assert !lane_is_unauthenticated(pool)
+        set_unauthenticated(pool, true)
+        assert lane_is_unauthenticated(pool)
+        set_unauthenticated(pool, false)
+        assert !lane_is_unauthenticated(pool)
+
+        assert !lane_is_limited(pool)
+        note_limited(pool)
+        assert lane_is_limited(pool)
+        let first = core_test_limited_state(pool)
+        assert first.1 == 1
+        note_limited(pool)
+        let second = core_test_limited_state(pool)
+        assert second.1 == 2
+        assert second.0 >= first.0
+        clear_limited(pool)
+        assert !lane_is_limited(pool)
+        let cleared = core_test_limited_state(pool)
+        assert cleared.1 == 0 && cleared.0 == 0
+
+        let backs: Vec<u64> = Vec.new()
+        for n in 0..10 {
+            backs.push(refusal_backoff_secs(n.to_u32()))
+        }
+        assert backs[0] == 30 && backs[1] == 30 && backs[2] == 60 && backs[3] == 120
+        assert backs[4] == 240 && backs[5] == 480 && backs[6] == 600 && backs[9] == 600
+
+        assert note_tcp_carrier(pool, "h2".clone())
+        assert !note_tcp_carrier(pool, "h2".clone())
+        assert note_tcp_carrier(pool, "h3".clone())
+        assert !note_tcp_carrier(pool, "h3".clone())
+        std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+    }
+}
+
+fn core_test_write(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
+}
+
+fn core_test_cli(path: str) -> Cli {
+    let c = default_cli()
+    c.config_mode = true
+    c.config_path = path.clone()
+    c.fronts_set = false
+    c
+}
+
+test "config reader parses inbounds, tun, ports and foxy settings" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_cfg")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let doc_text = "{\"inbounds\":[{\"protocol\":\"socks\",\"listen\":\"127.0.0.1\",\"port\":1081},{\"protocol\":\"socks\",\"tag\":\"ferrox-warp-hop\",\"port\":9090},{\"protocol\":\"http\",\"listen\":\"localhost\",\"port\":8081},{\"protocol\":\"mixed\",\"listen\":\"0.0.0.0\",\"port\":1082},{\"protocol\":\"tun\",\"tag\":\"tun0\"}],\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"u@example.com\",\"pass\":\"token\",\"country\":\"au\",\"carrier\":\"h2\"}}]}"
+        let path = std.path.join(dir, "config.json")
+        core_test_write(path.clone(), doc_text)
+        let doc = match read_config_doc(path.clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert doc.found
+        assert doc.settings.email == "u@example.com"
+        assert doc.settings.pass == "token"
+        assert doc.settings.country == "AU"
+        assert doc.settings.carrier == "h2"
+        assert doc.has_tun
+        assert doc.has_inbounds
+        assert doc.port_error is .None
+        assert doc.fronts.len() == 3
+        assert doc.fronts[0] == FRONT_SOCKS && doc.fronts[1] == FRONT_HTTP && doc.fronts[2] == FRONT_MIXED
+        assert (doc.socks ?? 0) == 1081
+        assert (doc.http ?? 0) == 8081
+        assert (doc.mixed ?? 0) == 1082
+        assert doc.inbounds.len() == 3
+        assert doc.inbounds[0].listen is .Some("127.0.0.1")
+        assert doc.inbounds[1].listen is .Some("localhost")
+        assert doc.inbounds[2].listen is .Some("0.0.0.0")
+
+        let bad_path = std.path.join(dir, "badport.json")
+        core_test_write(bad_path.clone(), "{\"inbounds\":[{\"protocol\":\"socks\",\"port\":0},{\"protocol\":\"http\",\"port\":70000}]}")
+        let bad = match read_config_doc(bad_path.clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert bad.port_error is .Some("inbound `socks` has no port in 1-65535")
+        assert bad.fronts.len() == 0
+
+        let missing = std.path.join(dir, "nope.json")
+        match read_config_doc(missing.clone()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == "cannot read config $missing: [Errno 2] No such file or directory: '$missing'",
+        }
+        let junk_path = std.path.join(dir, "junk.json")
+        core_test_write(junk_path.clone(), "{not json")
+        match read_config_doc(junk_path.clone()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert starts_with_text(err, "cannot read config $junk_path:"),
+        }
+        let comment_path = std.path.join(dir, "comment.json")
+        core_test_write(comment_path.clone(), "{\n// comment\n\"inbounds\":[]}")
+        match read_config_doc(comment_path.clone()) {
+            .Ok(_) => assert false,
+            .Err(err) => assert starts_with_text(err, "cannot read config $comment_path:"),
+        }
+    }
+}
+
+test "effective config resolves fronts, ports, overrides and vpn refusals" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_eff")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "config.json")
+        let cfg = "{\"inbounds\":[{\"protocol\":\"socks\",\"listen\":\"127.0.0.1\",\"port\":1081},{\"protocol\":\"http\",\"listen\":\"localhost\",\"port\":8081}],\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"email\":\"u@example.com\",\"pass\":\"tok\",\"country\":\"de\",\"directDomains\":[\"a.com\"]}}]}"
+        core_test_write(path.clone(), cfg)
+
+        let base = core_test_cli(path.clone())
+        let eff = match build_effective(clone_cli(base)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert eff.config_mode
+        assert eff.found
+        assert eff.kinds.len() == 2 && eff.kinds[0] == FRONT_SOCKS && eff.kinds[1] == FRONT_HTTP
+        assert eff.socks == 1081
+        assert eff.http == 8081
+        assert eff.settings.email == "u@example.com"
+        assert eff.settings.direct_domains.len() == 1
+
+        let only_http = core_test_cli(path.clone())
+        only_http.fronts_set = true
+        only_http.fronts = "http".clone()
+        let eff_http = match build_effective(clone_cli(only_http)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert eff_http.kinds.len() == 1 && eff_http.kinds[0] == FRONT_HTTP
+        assert eff_http.http == 8081
+
+        let missing_front = core_test_cli(path.clone())
+        missing_front.fronts_set = true
+        missing_front.fronts = "mixed".clone()
+        match build_effective(clone_cli(missing_front)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == "the config serves no mixed inbound; --fronts names it",
+        }
+
+        let overrides = core_test_cli(path.clone())
+        overrides.country_set = true
+        overrides.country = "au".clone()
+        overrides.carrier_set = true
+        overrides.carrier = "h1".clone()
+        overrides.email = "cli@example.com".clone()
+        overrides.exclude_ports = "53,853".clone()
+        let eff_ov = match build_effective(clone_cli(overrides)) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert eff_ov.settings.country == "AU"
+        assert eff_ov.settings.carrier == "h1"
+        assert eff_ov.settings.email == "cli@example.com"
+        assert eff_ov.settings.direct_ports.len() == 2
+
+        let vpn_no_tun = core_test_cli(path.clone())
+        vpn_no_tun.vpn = true
+        match build_effective(clone_cli(vpn_no_tun)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == "--vpn adds a TUN inbound to a generated config; this --config has none. Add a `tun` inbound to it, or drop --config and let the launcher generate one",
+        }
+
+        let proxy_ok = core_test_cli(path.clone())
+        proxy_ok.vpn_proxy = true
+        match build_effective(clone_cli(proxy_ok)) {
+            .Ok(_) => {},
+            .Err(_) => assert false,
+        }
+
+        let wildcard_path = std.path.join(dir, "wild.json")
+        core_test_write(wildcard_path.clone(), "{\"inbounds\":[{\"protocol\":\"socks\",\"listen\":\"0.0.0.0\",\"port\":1081}],\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"pass\":\"tok\"}}]}")
+        let proxy_bad = core_test_cli(wildcard_path.clone())
+        proxy_bad.vpn_proxy = true
+        match build_effective(clone_cli(proxy_bad)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == "inbound `socks` listens on 0.0.0.0, not loopback; this launcher reaches a front on 127.0.0.1, so use 127.0.0.1 or localhost",
+        }
+
+        let v6_path = std.path.join(dir, "v6.json")
+        core_test_write(v6_path.clone(), "{\"inbounds\":[{\"protocol\":\"http\",\"listen\":\"::1\",\"port\":8081}],\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"pass\":\"tok\"}}]}")
+        let proxy_v6 = core_test_cli(v6_path.clone())
+        proxy_v6.vpn_proxy = true
+        match build_effective(clone_cli(proxy_v6)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == "inbound `http` listens on ::1, not loopback; this launcher reaches a front on 127.0.0.1, so use 127.0.0.1 or localhost",
+        }
+
+        let all_path = std.path.join(dir, "all.json")
+        core_test_write(all_path.clone(), "{\"inbounds\":[{\"protocol\":\"mixed\",\"port\":1082}],\"outbounds\":[{\"protocol\":\"foxy\",\"settings\":{\"pass\":\"tok\"}}]}")
+        let proxy_all = core_test_cli(all_path.clone())
+        proxy_all.vpn_proxy = true
+        match build_effective(clone_cli(proxy_all)) {
+            .Ok(_) => assert false,
+            .Err(err) => assert err == "inbound `mixed` listens on all interfaces, not loopback; this launcher reaches a front on 127.0.0.1, so use 127.0.0.1 or localhost",
+        }
+    }
+}
+
+fn core_test_port_kinds(ids: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for id in ids {
+        out.push(id)
+    }
+    out
+}
+
+test "port planning adopts config ports and scans around a bound port" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_plan")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let cfg = std.path.join(dir, "config.json")
+        core_test_write(cfg.clone(), "{\"inbounds\":[{\"protocol\":\"socks\",\"port\":19080},{\"protocol\":\"http\",\"port\":19081}]}")
+        let ids: Vec<u8> = Vec.new()
+        ids.push(FRONT_SOCKS)
+        ids.push(FRONT_HTTP)
+        let plan = match plan_ports(ids.clone(), 10808, 8080, 10809, false, false, false, cfg.clone(), false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert plan.socks == 19080
+        assert plan.http == 19081
+        let override_plan = match plan_ports(ids.clone(), 10808, 28080, 10809, false, true, false, cfg.clone(), false) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert override_plan.http == 28080
+        assert override_plan.socks == 19080
+
+        let taken_only: Vec<u16> = Vec.new()
+        taken_only.push(65535)
+        match free_loopback_port(65535, taken_only) {
+            .Some(_) => assert false,
+            .None => {},
+        }
+
+        let scan_port = free_loopback_port(45000, Vec.new()) ?? return
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, scan_port)
+        let opts = std.sys.ListenOptions {
+            reuse_addr: true,
+            reuse_port: false,
+            backlog: 8,
+            v6_only: .None,
+        }
+        let bound: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.listen(addr, opts)?)
+        } catch {
+            err => Result.Err(err),
+        };
+        let listener = match bound {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        let missing = std.path.join(dir, "no-lane.json")
+        let socks_only: Vec<u8> = Vec.new()
+        socks_only.push(FRONT_SOCKS)
+        let scanned = match plan_ports(socks_only, scan_port, 8080, 10809, false, false, false, missing, true) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            },
+        };
+        assert scanned.socks != scan_port
+        std.sys.Net.close_quiet(move listener)
+    }
+}
+
+test "front listeners and hosts keep loopback alias and bad port entries" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_listen")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "config.json")
+        core_test_write(path.clone(), "{\"inbounds\":[{\"protocol\":\"socks\",\"listen\":\"127.0.0.2\",\"port\":1},{\"protocol\":\"socks\",\"listen\":\"127.0.0.1\",\"port\":2}]}")
+        let kinds: Vec<u8> = Vec.new()
+        kinds.push(FRONT_SOCKS)
+        let listens = config_front_listeners(path.clone(), kinds.clone())
+        assert listens.len() == 1 && listens[0] == "127.0.0.2"
+        assert front_host_from_listen("127.0.0.2") == "127.0.0.2"
+        assert front_host_from_listen("0.0.0.0") == "127.0.0.1"
+        assert front_host_from_listen("::") == "[::1]"
+        assert front_host_from_listen("[::1]") == "[::1]"
+        assert front_host_from_listen("localhost") == "localhost"
+        assert front_host_from_listen("") == "127.0.0.1"
+
+        let bad = std.path.join(dir, "bad.json")
+        core_test_write(bad.clone(), "{\"inbounds\":[{\"protocol\":\"socks\",\"listen\":\"127.0.0.5\",\"port\":0}]}")
+        let doc = match read_config_doc(bad.clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert doc.port_error is .Some("inbound `socks` has no port in 1-65535")
+        assert doc.listeners.len() == 1
+        let bad_listens = config_front_listeners(bad.clone(), kinds.clone())
+        assert bad_listens.len() == 1 && bad_listens[0] == "127.0.0.5"
+        let hosts = config_front_hosts(bad, kinds)
+        assert hosts.len() == 1 && hosts[0] == "127.0.0.5"
+    }
+}
+
+test "explicit duplicate front ports and repeated front names match the reference" {
+    let cli = default_cli()
+    cli.socks = 8080
+    cli.socks_set = true
+    cli.http = 8080
+    cli.http_set = true
+    let ids: Vec<u8> = Vec.new()
+    ids.push(FRONT_SOCKS)
+    ids.push(FRONT_HTTP)
+    match dup_explicit_ports(clone_cli(cli.clone()), ids.clone()) {
+        .Some(msg) => assert msg == "two fronts cannot share port 8080 (socks and http); nothing was started.",
+        .None => assert false,
+    }
+    cli.http_set = false
+    match dup_explicit_ports(clone_cli(cli.clone()), ids.clone()) {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    let dups = split_front_names("socks, http,socks,,".clone())
+    assert dups.len() == 3 && dups[0] == "socks" && dups[1] == "http" && dups[2] == "socks"
+    assert dup_front_port(dups_kinds(), 10808, 8080, 10808) is .Some(10808)
+}
+
+fn dups_kinds() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(FRONT_SOCKS)
+    out.push(FRONT_MIXED)
+    out
+}
+
+test "generated lane config writes named fronts and foxy settings" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_gen")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "lane.json")
+        let kinds: Vec<u8> = Vec.new()
+        kinds.push(FRONT_SOCKS)
+        kinds.push(FRONT_MIXED)
+        let upstream: Option<Upstream> = .None
+        let domains: Vec<str> = Vec.new()
+        domains.push("example.com".clone())
+        let ports: Vec<u16> = Vec.new()
+        ports.push(53)
+        let wrote = write_generated_config(
+            path.clone(),
+            kinds,
+            19080,
+            19081,
+            19082,
+            "user@example.com".clone(),
+            "secret".clone(),
+            "h2".clone(),
+            "".clone(),
+            "".clone(),
+            domains,
+            ports,
+            upstream,
+            "AU".clone(),
+            "Sydney".clone(),
+            "/tmp/token.json".clone(),
+            false,
+            "native".clone(),
+            false,
+            1500,
+            "".clone(),
+            "192.0.2.1".clone(),
+            empty_gen_plan(),
+        );
+        match wrote {
+            .Ok(_) => {},
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let doc = match read_config_doc(path.clone()) {
+            .Ok(v) => v,
+            .Err(err) => {
+                assert starts_with_text(err, "cannot read config $path:")
+                return
+            },
+        };
+        assert doc.found
+        assert doc.fronts.len() == 2 && doc.fronts[0] == FRONT_SOCKS && doc.fronts[1] == FRONT_MIXED
+        assert (doc.socks ?? 0) == 19080
+        assert doc.http is .None
+        assert (doc.mixed ?? 0) == 19082
+        assert doc.settings.email == "user@example.com"
+        assert doc.settings.password == "secret"
+        assert doc.settings.country == "AU"
+        assert doc.settings.city == "SYDNEY"
+        assert doc.settings.carrier == "h2"
+        assert doc.settings.token_file == "/tmp/token.json"
+        assert doc.settings.direct_domains.len() == 1 && doc.settings.direct_domains[0] == "example.com"
+        assert doc.settings.direct_ports.len() == 1 && doc.settings.direct_ports[0] == 53
+    }
+}
+
+test "generated lane config puts the tun inbound first and canonicalizes paths" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_tun")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "lane-tun.json")
+        let kinds: Vec<u8> = Vec.new()
+        kinds.push(FRONT_HTTP)
+        let upstream: Option<Upstream> = .None
+        let domains: Vec<str> = Vec.new()
+        let ports: Vec<u16> = Vec.new()
+        let wrote = write_generated_config(
+            path.clone(),
+            kinds,
+            19080,
+            19081,
+            19082,
+            "".clone(),
+            "".clone(),
+            "auto".clone(),
+            "".clone(),
+            "".clone(),
+            domains,
+            ports,
+            upstream,
+            "".clone(),
+            "".clone(),
+            "".clone(),
+            true,
+            "userspace".clone(),
+            true,
+            1400,
+            "tun9".clone(),
+            "192.0.2.1".clone(),
+            empty_gen_plan(),
+        );
+        match wrote {
+            .Ok(_) => {},
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let doc = match read_config_doc(path.clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert doc.has_tun
+        assert doc.fronts.len() == 1 && doc.fronts[0] == FRONT_HTTP
+        assert (doc.http ?? 0) == 19081
+        let canonical = canonical_or_raw(path.clone())
+        assert canonical.len() > 0
+        let missing = std.path.join(dir, "missing.json")
+        assert canonical_or_raw(missing.clone()) == missing
+    }
+}
+
+test "generated foxy outbound carries a pasted pass for the worker" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("foxy_pass")?
+        defer { std.r#test.TempDir.close_quiet(move td) }
+        let dir: str = std.r#test.TempDir.path(td)
+        let path = std.path.join(dir, "lane-pass.json")
+        let settings = default_settings()
+        settings.email = "user@example.com".clone()
+        settings.password = "secret".clone()
+        settings.pass = "minted-pass-token".clone()
+        settings.carrier = "h2".clone()
+        let outbound = match gen_foxy_outbound(settings, "US".clone(), "".clone(), "".clone(), "".clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        let kinds: Vec<u8> = Vec.new()
+        kinds.push(FRONT_SOCKS)
+        let wrote = write_generated_document(
+            path.clone(),
+            kinds,
+            19080,
+            19081,
+            19082,
+            false,
+            "native".clone(),
+            false,
+            1500,
+            "".clone(),
+            "".clone(),
+            outbound,
+            empty_gen_plan(),
+        );
+        assert wrote is .Ok(_)
+        let doc = match read_config_doc(path.clone()) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        };
+        assert doc.settings.email == "user@example.com"
+        assert doc.settings.password == "secret"
+        assert doc.settings.pass == "minted-pass-token"
+    }
+}
+
+test "pass allowance is claimed once per distinct line" {
+    provide { quic.Native, FoxyNet, std.sys.Host, tls.Disabled } {
+        let pool = new_h2_pool()
+        let first = Pass {
+            token: "t".clone(),
+            expires_at: .Some(epoch_secs() + 600u64),
+            quota_remaining: .Some(1_000u64),
+            quota_reset: .Some(120u64),
+            quota_limit: .Some(2_000u64),
+        }
+        pool_install_pass(pool, first)
+        let line1 = match Pass.allowance_line(pool_pass_snapshot(pool)) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        assert line1.len() > 0
+        assert pool_claim_announcement(pool, line1.clone())
+        assert !pool_claim_announcement(pool, line1.clone())
+        let second = Pass {
+            token: "t".clone(),
+            expires_at: .Some(epoch_secs() + 600u64),
+            quota_remaining: .Some(100u64),
+            quota_reset: .Some(120u64),
+            quota_limit: .Some(2_000u64),
+        }
+        pool_install_pass(pool, second)
+        let line2 = match Pass.allowance_line(pool_pass_snapshot(pool)) {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        assert line2 != line1
+        assert pool_claim_announcement(pool, line2.clone())
+        assert !pool_claim_announcement(pool, line2)
+        assert pool_claim_renewal(pool)
+        assert !pool_claim_renewal(pool)
+        std.sync.Shared.release_mutex_with<H2PoolState>(move pool, drop_pool_state)
+    }
+}

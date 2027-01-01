@@ -1,0 +1,553 @@
+namespace foxy
+
+pub struct BenchResult {
+    pub iters: u64
+    pub checksum: u64
+    pub time_ns: u64
+}
+
+pub fn fnv_text(text: str) -> u64 {
+    std.hash.fnv1a(std.bytes.of_str(text))
+}
+
+pub fn fnv_bytes(bytes: [u8]) -> u64 {
+    std.hash.fnv1a(bytes)
+}
+
+/// Rust `str` Debug quoting, so the harness checksums match the Rust proof harness.
+fn push_hex_lower(mut out: str, b: u8) {
+    let hi = b >> 4
+    let lo = b & 0x0f
+    if b >= 16 {
+        out.push_byte((if hi < 10 { '0' + hi } else { 'a' + hi - 10 }) & 127)
+    }
+    out.push_byte((if lo < 10 { '0' + lo } else { 'a' + lo - 10 }) & 127)
+}
+
+pub fn debug_quote(mut out: str, value: str) {
+    out.push("\"")
+    let bytes = std.bytes.of_str(value)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let special = b == '"' || b == '\\' || b < 0x20 || b == 0x7f
+        if !special {
+            continue
+        }
+        if i > start {
+            out.push(value[start..i])
+        }
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b == 0 {
+            out.push("\\0")
+        } else {
+            out.push("\\u{")
+            push_hex_lower(mut out, b)
+            out.push("}")
+        }
+        start = i + 1
+    }
+    if start < bytes.len() {
+        out.push(value[start..bytes.len()])
+    }
+    out.push("\"")
+}
+
+pub fn debug_foxy_link(link: FoxyLink) -> str {
+    let out = std.text.with_capacity(160)
+    out.push("FoxyLink { authority: ")
+    debug_quote(mut out, link.authority)
+    out.push(", params: {")
+    let first = true
+    for i in 0..link.params.len() {
+        let pair = link.params[i]
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        debug_quote(mut out, pair.0)
+        out.push(": ")
+        debug_quote(mut out, pair.1)
+    }
+    out.push("}, name: ")
+    debug_quote(mut out, link.name)
+    out.push(" }")
+    out
+}
+
+pub fn debug_candidate(c: Candidate) -> str {
+    let out = std.text.with_capacity(100)
+    out.push("Candidate { host: ")
+    debug_quote(mut out, c.host)
+    out.push(", port: ")
+    std.text.push_u64(mut out, c.port.to_u64())
+    out.push(", country: ")
+    debug_quote(mut out, c.country)
+    out.push(", city: ")
+    debug_quote(mut out, c.city)
+    out.push(" }")
+    out
+}
+
+pub fn debug_candidates(edges: Vec<Candidate>) -> str {
+    let out = std.text.with_capacity(edges.len() * 80u64 + 2)
+    out.push("[")
+    for i in 0..edges.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(debug_candidate(edges[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn debug_hawk(result: Option<(str, [u8; 32])>) -> str {
+    let out = std.text.with_capacity(200)
+    match result {
+        .None => out.push("None"),
+        .Some(pair) => {
+            out.push("Some((")
+            debug_quote(mut out, pair.0)
+            out.push(", [")
+            for i in 0..32u64 {
+                if i > 0 {
+                    out.push(", ")
+                }
+                std.text.push_u64(mut out, pair.1[i].to_u64())
+            }
+            out.push("]))")
+        },
+    }
+    out
+}
+
+fn bench_len<T>(iters: u64, checksum: u64, op: || -> T, touch: |T| -> u64) -> BenchResult {
+    let started = std.perf.now_ns()
+    for _ in 0..iters {
+        let value = op()
+        let kept = touch(value).black_box()
+        let _ = kept
+    }
+    let elapsed = std.perf.now_ns() - started
+    BenchResult { iters, checksum, time_ns: elapsed }
+}
+
+fn bench_text(iters: u64, op: || -> str) -> BenchResult {
+    let first = op()
+    let checksum = fnv_text(first)
+    bench_len(iters, checksum, op, |text| text.len())
+}
+
+fn bench_text_into(iters: u64, op: || -> str) -> BenchResult {
+    let first = op()
+    let checksum = fnv_text(first)
+    bench_len(iters, checksum, op, |text| text.len())
+}
+
+fn bench_body(iters: u64, op: || -> Body) -> BenchResult {
+    let first = op()
+    let checksum = fnv_bytes(first.bytes())
+    bench_len(iters, checksum, op, |body| body.len())
+}
+
+fn bench_login_body(iters: u64, op: || -> LoginBody) -> BenchResult {
+    let first = op()
+    let checksum = fnv_bytes(first.bytes())
+    bench_len(iters, checksum, op, |body| body.len())
+}
+
+fn bench_token_body(iters: u64, op: || -> TokenBody) -> BenchResult {
+    let first = op()
+    let checksum = fnv_bytes(first.bytes())
+    bench_len(iters, checksum, op, |body| body.len())
+}
+
+fn bench_u64(iters: u64, op: || -> u64) -> BenchResult {
+    let checksum = op()
+    let started = std.perf.now_ns()
+    for _ in 0..iters {
+        let value = op().black_box()
+        let _ = value
+    }
+    let elapsed = std.perf.now_ns() - started
+    BenchResult { iters, checksum, time_ns: elapsed }
+}
+
+fn catalog_fixture(count: u32) -> Vec<Candidate> {
+    let edges: Vec<Candidate> = Vec.with_capacity(count.to_u64())
+    for index in 0..count.to_u64() {
+        let idx = index.to_u32()
+        let two = if idx < 10u32 {
+            "0${idx}"
+        } else {
+            "${idx}"
+        }
+        let host = "edge-${two}.example.test"
+        let country = if idx % 32 == 0 { "US" } else { "DE" }
+        let city = if idx % 32 == 0 { "nyc" } else { "berlin" }
+        edges.push(Candidate.new(host, 443, country, city))
+    }
+    edges
+}
+
+fn bench_catalog_pinned(count: u32, iters: u64) -> BenchResult {
+    let edges = catalog_fixture(count)
+    let first = pinned(edges, "us")
+    let checksum = fnv_text(debug_candidates(first))
+    bench_len(iters, checksum, || { pinned(edges, "us") }, |edges| edges.len())
+}
+
+fn bench_catalog_tier(count: u32, iters: u64) -> BenchResult {
+    let edges = catalog_fixture(count)
+    let first = tier(edges, "us", "nyc", 8)
+    let checksum = fnv_text(debug_candidates(first))
+    bench_len(iters, checksum, || { tier(edges, "us", "nyc", 8) }, |edges| edges.len())
+}
+
+fn bench_link(iters: u64, text: str) -> BenchResult {
+    let parsed = FoxyLink.parse(text) ?? FoxyLink { authority: "", params: [], name: "" }
+    let checksum = fnv_text(debug_foxy_link(parsed))
+    bench_len(iters, checksum, || { FoxyLink.parse(text) ?? FoxyLink { authority: "", params: [], name: "" } }, |link| link.params.len())
+}
+
+fn escape_into_value(value: str) -> str {
+    let out = ""
+    escape_json_into(value, mut out)
+    out
+}
+
+fn bench_escape_into(iters: u64, value: str) -> BenchResult {
+    bench_text_into(iters, || { escape_into_value(value) })
+}
+
+fn hkdf_prk() -> [u8; 32] {
+    hkdf_extract(std.bytes.of_str("foxy hkdf proof salt"), std.bytes.of_str("foxy hkdf proof ikm"))
+}
+
+fn bench_hkdf(iters: u64, info: str, want: u64) -> BenchResult {
+    let prk = hkdf_prk()
+    let first = hkdf_expand(prk, std.bytes.of_str(info), want)
+    let checksum = fnv_bytes(first)
+    bench_len(iters, checksum, || { hkdf_expand(prk, std.bytes.of_str(info), want) }, |bytes| bytes.len())
+}
+
+fn bench_hawk_credentials(iters: u64, token: str) -> BenchResult {
+    let first = hawk_credentials(token)
+    let checksum = fnv_text(debug_hawk(first))
+    bench_len(iters, checksum, || { hawk_credentials(token) }, |result| match result {
+        .None => 0u64,
+        .Some(pair) => pair.0.len(),
+    })
+}
+
+fn long_escape(unit: str, repeat: u64) -> str {
+    std.text.repeat(unit, repeat)
+}
+
+fn escape_fixtures() -> (str, str, str, str, str, str, str, str, str, str, str) {
+    let ascii = long_escape("a\"b\\c\nd\te\r", 16)
+    let control = long_escape("\u{0}\u{1}\u{1f}\t\n", 32)
+    let unicode = long_escape("plain-€-😀-\"-line\n\t", 24)
+    let long = long_escape("a\"b\\c\nd\te\r", 128)
+    let sparse = std.text.concat("a".repeat(240), std.text.concat("\"", "b".repeat(240)))
+    let control_long = long_escape("\u{0}\u{1}\u{1f}\t\n", 128)
+    let unicode_long = long_escape("plain-€-😀-\"-line\n\t", 96)
+    let sparse_long = std.text.concat("a".repeat(1024), std.text.concat("\"", "b".repeat(1024)))
+    let unicode_short = long_escape("plain-€-😀-\"-line\n\t", 8)
+    let sparse_short = std.text.concat("a".repeat(96), std.text.concat("\"", "b".repeat(96)))
+    let empty = ""
+    (ascii, control, unicode, long, sparse, control_long, unicode_long, sparse_long, unicode_short, sparse_short, empty)
+}
+
+pub fn run_scenario(name: str) -> Option<BenchResult> needs { FoxyCrypto } {
+    match name {
+        "login_body" => {
+            let email = "user@example.test".clone()
+            let auth = "stretched-password-value".clone()
+            let method = "email".clone()
+            .Some(bench_login_body(100_000, || { login_body(email, auth, method) }))
+        },
+        "login_body_short" => {
+            let email = "u@e.test".clone()
+            let auth = "pw".clone()
+            let method = "email".clone()
+            .Some(bench_login_body(100_000, || { login_body(email, auth, method) }))
+        },
+        "login_body_no_method" => {
+            let email = "u@e.test".clone()
+            let auth = "pw".clone()
+            let method = "".clone()
+            .Some(bench_login_body(100_000, || { login_body(email, auth, method) }))
+        },
+        "login_body_unicode" => {
+            let email = "usér@example.test".clone()
+            let auth = "pässwörd".clone()
+            let method = "email".clone()
+            .Some(bench_login_body(100_000, || { login_body(email, auth, method) }))
+        },
+        "login_body_long" => {
+            let email = std.text.concat("a".repeat(512), "@example.test")
+            let auth = "b".repeat(512)
+            let method = "email".clone()
+            .Some(bench_login_body(50_000, || { login_body(email, auth, method) }))
+        },
+        "login_body_escape" => {
+            let email = "u\"s\\er\n@example.test".clone()
+            let auth = "p\"w\\d".clone()
+            let method = "email".clone()
+            .Some(bench_login_body(100_000, || { login_body(email, auth, method) }))
+        },
+        "token_body" => {
+            let grant = "fxa-credentials".clone()
+            let refresh = "refresh-token-value".clone()
+            .Some(bench_token_body(100_000, || { token_body(grant, refresh) }))
+        },
+        "token_body_short" => {
+            let grant = "fxa-credentials".clone()
+            let refresh = "".clone()
+            .Some(bench_token_body(100_000, || { token_body(grant, refresh) }))
+        },
+        "token_body_long" => {
+            let grant = "fxa-credentials".clone()
+            let refresh = "r".repeat(1024)
+            .Some(bench_token_body(50_000, || { token_body(grant, refresh) }))
+        },
+        "code_body" => {
+            let code = "123456".clone()
+            .Some(bench_body(100_000, || { code_body(code) }))
+        },
+        "body_escape" => {
+            let fields: Vec<(str, str)> = []
+            fields.push(("k", "a\"b\\c\nd"))
+            fields.push(("e", ""))
+            .Some(bench_body(100_000, || { json_body(fields) }))
+        },
+        "body_unicode" => {
+            let fields = [("email", "ï@example.com")]
+            .Some(bench_body(100_000, || { json_body(fields) }))
+        },
+        "escape_json_ascii" => {
+            let value = long_escape("a\"b\\c\nd\te\r", 16)
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_control" => {
+            let value = long_escape("\u{0}\u{1}\u{1f}\t\n", 32)
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_unicode" => {
+            let value = long_escape("plain-€-😀-\"-line\n\t", 24)
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_long" => {
+            let value = long_escape("a\"b\\c\nd\te\r", 128)
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_sparse" => {
+            let value = std.text.concat("a".repeat(240), std.text.concat("\"", "b".repeat(240)))
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_into_ascii" => {
+            let value = long_escape("a\"b\\c\nd\te\r", 16)
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_into_control" => {
+            let value = long_escape("\u{0}\u{1}\u{1f}\t\n", 32)
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_into_unicode" => {
+            let value = long_escape("plain-€-😀-\"-line\n\t", 24)
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_into_long" => {
+            let value = long_escape("a\"b\\c\nd\te\r", 128)
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_into_sparse" => {
+            let value = std.text.concat("a".repeat(240), std.text.concat("\"", "b".repeat(240)))
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_control_long" => {
+            let value = long_escape("\u{0}\u{1}\u{1f}\t\n", 128)
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_unicode_long" => {
+            let value = long_escape("plain-€-😀-\"-line\n\t", 96)
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_sparse_long" => {
+            let value = std.text.concat("a".repeat(1024), std.text.concat("\"", "b".repeat(1024)))
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_into_control_long" => {
+            let value = long_escape("\u{0}\u{1}\u{1f}\t\n", 128)
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_into_unicode_long" => {
+            let value = long_escape("plain-€-😀-\"-line\n\t", 96)
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_into_sparse_long" => {
+            let value = std.text.concat("a".repeat(1024), std.text.concat("\"", "b".repeat(1024)))
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_unicode_short" => {
+            let value = long_escape("plain-€-😀-\"-line\n\t", 8)
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "escape_json_into_unicode_short" => {
+            let value = long_escape("plain-€-😀-\"-line\n\t", 8)
+            .Some(bench_escape_into(100_000, value))
+        },
+        "escape_json_sparse_short" => {
+            let value = std.text.concat("a".repeat(96), std.text.concat("\"", "b".repeat(96)))
+            .Some(bench_text(100_000, || { escape_json(value) }))
+        },
+        "hawk_normalised" => {
+            let body: [u8; 2048] = ['b'; 2048]
+            .Some(bench_text(100_000, || {
+                hawk_normalised("post", "/api/v1/token/refresh/with/some/path/segments/here", "vpn.mozilla.org", 443, body, 18446744073709551615u64, "nonce-0123456789")
+            }))
+        },
+        "hawk_normalised_ascii" => {
+            let body: [u8; 128] = ['b'; 128]
+            .Some(bench_text(100_000, || {
+                hawk_normalised("get", "/api/v1/token/refresh", "vpn.mozilla.org", 443, body, 18446744073709551615u64, "nonce-0123456789")
+            }))
+        },
+        "hawk_normalised_unicode" => {
+            let body: [u8; 256] = ['b'; 256]
+            .Some(bench_text(100_000, || {
+                hawk_normalised("post", "/api/v1/tökén/refrésh", "vpn.mozilla.org", 443, body, 18446744073709551615u64, "nonce-0123456789")
+            }))
+        },
+        "signed_header" => {
+            let body: [u8; 4096] = ['b'; 4096]
+            let key: [u8; 32] = [0x5a; 32]
+            .Some(bench_text(100_000, || {
+                signed_header("post", "/api/v1/token/refresh/with/some/path/segments/here", "vpn.mozilla.org", 443, body, 18446744073709551615u64, "nonce-0123456789", "token-id-0123456789abcdef0123456789", key)
+            }))
+        },
+        "signed_header_short" => {
+            let body: [u8; 128] = ['b'; 128]
+            let key: [u8; 32] = [0x5a; 32]
+            .Some(bench_text(100_000, || {
+                signed_header("get", "/api/v1/token/refresh", "vpn.mozilla.org", 443, body, 18446744073709551615u64, "nonce-0123456789", "token-id-0123456789abcdef0123456789", key)
+            }))
+        },
+        "signed_header_long" => {
+            let body: [u8; 8192] = ['b'; 8192]
+            let key: [u8; 32] = [0x5a; 32]
+            .Some(bench_text(50_000, || {
+                signed_header("post", "/api/v1/token/refresh/with/a/longer/path/that/keeps/going/for/a/while", "vpn.mozilla.org", 443, body, 18446744073709551615u64, "nonce-0123456789abcdef0123456789abcdef", "token-id-0123456789abcdef0123456789", key)
+            }))
+        },
+        "jwt_expiry" => {
+            let payload = "{\"exp\":1893456000,\"sub\":\"proof"
+            while (payload.len() + 2) % 3 != 0 {
+                payload.push("x")
+            }
+            payload.push("\"}")
+            let token = "header.${base64_encode(std.bytes.of_str(payload))}.signature"
+            .Some(bench_u64(50_000, || { jwt_expiry(token) ?? 18446744073709551615u64 }))
+        },
+        "hkdf_expand_32" => .Some(bench_hkdf(100_000, "authPW", 32)),
+        "hkdf_expand_64" => .Some(bench_hkdf(100_000, "sessionToken", 64)),
+        "hkdf_expand_96" => .Some(bench_hkdf(100_000, "foxy-proof-info", 96)),
+        "hkdf_expand_42" => .Some(bench_hkdf(100_000, "f0f1f2f3f4f5f6f7f8f9", 42)),
+        "hkdf_expand_256" => .Some(bench_hkdf(50_000, "foxy-proof-info-for-a-wider-expansion", 256)),
+        "hkdf_expand_long_info" => .Some(bench_hkdf(20_000, "i".repeat(200), 96)),
+        "hawk_credentials_64" => .Some(bench_hawk_credentials(100_000, std.text.repeat("0123456789abcdef", 4))),
+        "hawk_credentials_128" => .Some(bench_hawk_credentials(100_000, std.text.repeat("0123456789abcdef", 8))),
+        "hawk_credentials_256" => .Some(bench_hawk_credentials(100_000, std.text.repeat("0123456789abcdef", 16))),
+        "hawk_credentials_300" => .Some(bench_hawk_credentials(50_000, std.text.repeat("0123456789abcdef", 19))),
+        "auth_pw_long_email" => {
+            let email = std.text.concat("a".repeat(300), "@example.test")
+            .Some(bench_text(1_000, || { auth_pw(email, "stretched-password-value") }))
+        },
+        "hex_to_bytes_invalid" => {
+            let token = std.text.concat("zz".repeat(99), "0f")
+            let first = hex_decode_skip(token)
+            let checksum = fnv_bytes(first)
+            .Some(bench_len(100_000, checksum, || { hex_decode_skip(token) }, |bytes| bytes.len()))
+        },
+        "catalog_country" => .Some(bench_catalog_pinned(12, 100_000)),
+        "catalog_country_wide" => .Some(bench_catalog_pinned(96, 100_000)),
+        "catalog_country_huge" => .Some(bench_catalog_pinned(256, 20_000)),
+        "catalog_tier" => .Some(bench_catalog_tier(12, 100_000)),
+        "catalog_tier_wide" => .Some(bench_catalog_tier(96, 100_000)),
+        "catalog_tier_huge" => .Some(bench_catalog_tier(256, 20_000)),
+        "authority_port_443" => {
+            let c = Candidate.new("edge.example.test", 443, "US", "nyc")
+            .Some(bench_text(100_000, || { c.authority() }))
+        },
+        "link_percent_decode" => {
+            let params: Vec<str> = []
+            for index in 0..12u64 {
+                params.push("key${index}=value%20${index}%2F%0Aline%25%3D%26more${index}")
+            }
+            let query = std.text.join(params, "&")
+            let link = "foxy://%61uthority.example?${query}#%6eame%20here"
+            .Some(bench_link(100_000, link))
+        },
+        "link_parse_plain" => .Some(bench_link(100_000, "foxy://edge.example/path?key=value&other=plain".clone())),
+        "link_parse_long" => {
+            let authority = std.text.concat("a".repeat(512), ".edge.example")
+            let value = "b".repeat(1024)
+            let path = "c".repeat(512)
+            let link = "foxy://${authority}/${path}?key=${value}"
+            .Some(bench_link(50_000, link))
+        },
+        "link_parse_unicode" => .Some(bench_link(100_000, "foxy://%65dge.example/%E2%82%AC%20path?q=%E2%82%AC%20value#%C3%A9".clone())),
+        "link_parse_many_params" => {
+            let params: Vec<str> = []
+            for index in 0..64u64 {
+                let two = if index < 10 { "0${index}" } else { "${index}" }
+                params.push("key${two}=value%20${two}%2F%0Aline%25")
+            }
+            let query = std.text.join(params, "&")
+            let link = "foxy://edge.example/path?${query}"
+            .Some(bench_link(50_000, link))
+        },
+        "link_parse_authority_escapes" => .Some(bench_link(100_000, "foxy://%61%75%74%68%6f%72%69%74%79%2e%65%78%61%6d%70%6c%65/path?k=v".clone())),
+        "link_parse_fragment_escapes" => .Some(bench_link(100_000, "foxy://edge.example/path?k=v#%6e%61%6d%65%20%68%65%72%65%2f%25".clone())),
+        "link_parse_authority_only" => .Some(bench_link(100_000, "foxy://edge.example?".clone())),
+        "link_parse_name_only" => .Some(bench_link(100_000, "foxy://edge.example/path#home%20name".clone())),
+        "link_parse_authority_and_name" => .Some(bench_link(100_000, "foxy://%65dge.example/path#home%20name".clone())),
+        "link_parse_plain_params" => {
+            let params: Vec<str> = []
+            for index in 0..32u64 {
+                let two = if index < 10 { "0${index}" } else { "${index}" }
+                params.push("key${two}=value${two}")
+            }
+            let query = std.text.join(params, "&")
+            let link = "foxy://edge.example/path?${query}"
+            .Some(bench_link(50_000, link))
+        },
+        "link_parse_long_escapes" => {
+            let value = std.text.repeat("%61", 22)
+            let link = "foxy://edge.example/path?key=${value}"
+            .Some(bench_link(100_000, link))
+        },
+        "link_parse_long_escapes_overflow" => {
+            let value = std.text.concat("b".repeat(54), "%61%61%61%61%61%61%61%61%61%61%61")
+            let link = "foxy://edge.example/path?key=${value}"
+            .Some(bench_link(100_000, link))
+        },
+        "link_parse_long_escapes_large" => {
+            let value = std.text.repeat("%61", 60)
+            let link = "foxy://edge.example/path#${value}"
+            .Some(bench_link(50_000, link))
+        },
+        _ => .None,
+    }
+}
